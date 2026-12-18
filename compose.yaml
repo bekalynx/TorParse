@@ -1,0 +1,141 @@
+# Start with ./setup.sh (it writes .env). Everything TorParse stores is in DATA_DIR.
+#
+# The "inside" network has no route to the internet: the crawler, parsers and database
+# can reach the outside world only through the Tor containers, so a bug cannot leak
+# the server's address. No port is published on the host.
+name: torparse
+
+x-common: &common
+  user: "${RUN_UID:?run ./setup.sh first}:${RUN_GID:?run ./setup.sh first}"
+  restart: unless-stopped
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  ulimits: {nofile: 65536}
+  networks: [inside]
+  cpu_shares: 256          # gives way to other containers when the machine is busy
+  logging: &logging
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+x-app: &app
+  <<: *common
+  image: torparse
+  read_only: true
+  tmpfs: [/tmp]
+  environment: &app-env
+    TORPARSE_DATABASE_URL: postgresql://torparse:${DB_PASSWORD}@db:5432/torparse
+    TORPARSE_PROXIES: socks5h://tor1:9050,socks5h://tor2:9050,socks5h://tor3:9050,socks5h://tor4:9050
+    TORPARSE_DATA_DIR: /data
+    TORPARSE_DISK_BUDGET_GB: ${DISK_BUDGET_GB:-60}
+    TORPARSE_MIN_FREE_GB: ${MIN_FREE_GB:-20}
+    TORPARSE_CONCURRENCY: ${CONCURRENCY:-100}
+    TORPARSE_PARSE_WORKERS: ${PARSE_WORKERS:-8}
+  volumes: ["${DATA_DIR:-./data}/torparse:/data"]
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+
+x-tor: &tor
+  <<: *common
+  image: torparse
+  read_only: true
+  tmpfs: [/tmp]
+  networks: [inside, outside]
+  mem_limit: 1g
+  command: [tor, -f, /dev/null, --defaults-torrc, /dev/null, --ignore-missing-torrc, --ClientOnly, "1",
+            --SocksPort, "0.0.0.0:9050", --DataDirectory, /tor, --Log, notice stdout]
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+
+services:
+  db:
+    <<: *common
+    image: postgres:18-trixie
+    environment:
+      POSTGRES_USER: torparse
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?run ./setup.sh first}
+      POSTGRES_INITDB_ARGS: --locale=C.UTF-8 --encoding=UTF8
+    command: [postgres, -c, shared_buffers=2GB, -c, max_wal_size=1GB, -c, random_page_cost=1.5]
+    volumes: ["${DATA_DIR:-./data}/postgres:/var/lib/postgresql"]
+    shm_size: 1g
+    cpus: 4
+    mem_limit: 8g
+    stop_grace_period: 2m
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, torparse]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  migrate:
+    <<: *app
+    build: {context: ., target: app}
+    restart: "no"
+    command: [torparse, migrate]
+    depends_on:
+      db: {condition: service_healthy}
+
+  tor1: {<<: *tor, volumes: ["${DATA_DIR:-./data}/tor1:/tor"]}
+  tor2: {<<: *tor, volumes: ["${DATA_DIR:-./data}/tor2:/tor"]}
+  tor3: {<<: *tor, volumes: ["${DATA_DIR:-./data}/tor3:/tor"]}
+  tor4: {<<: *tor, volumes: ["${DATA_DIR:-./data}/tor4:/tor"]}
+
+  crawl:
+    <<: *app
+    command: [torparse, crawl]
+    cpus: 2
+    mem_limit: 6g
+    stop_grace_period: 1m
+
+  parse:
+    <<: *app
+    command: [torparse, parse]
+    cpus: 8
+    mem_limit: 8g
+    stop_grace_period: 1m
+
+  maintain:
+    <<: *app
+    command: [torparse, maintain]
+    cpus: 2
+    mem_limit: 2g
+
+  # For ./tp: one-off commands such as `./tp status`.
+  cli:
+    <<: *app
+    profiles: [tools]
+    restart: "no"
+    entrypoint: [torparse]
+    command: [--help]
+
+  # docker compose run --rm test            (add: python -m pytest -q --heavy  for stress tests)
+  test:
+    <<: *common
+    profiles: [test]
+    restart: "no"
+    image: torparse-test
+    build: {context: ., target: test}
+    environment:
+      TORPARSE_TEST_DATABASE_URL: postgresql://torparse:test@testdb:5432/torparse_test
+    tmpfs: [/tmp]
+    cpus: 4
+    mem_limit: 4g
+    depends_on:
+      testdb: {condition: service_healthy}
+  testdb:
+    image: postgres:18-trixie
+    profiles: [test]
+    networks: [inside]
+    logging: *logging
+    environment: {POSTGRES_USER: torparse, POSTGRES_PASSWORD: test, POSTGRES_DB: torparse_test}
+    command: [postgres, -c, fsync=off]
+    tmpfs: ["/var/lib/postgresql:size=2g"]
+    mem_limit: 4g
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, torparse]
+      interval: 2s
+      retries: 60
+
+networks:
+  inside: {internal: true}
+  outside: {}

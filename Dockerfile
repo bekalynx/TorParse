@@ -1,0 +1,21 @@
+# One image for every TorParse service: Python, Tor and the PostgreSQL client tools.
+FROM python:3.15-slim-trixie AS app
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
+# pg_dump must not be older than the server (18), so it comes from PostgreSQL's own repository.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates postgresql-common tor \
+ && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
+ && apt-get install -y --no-install-recommends postgresql-client-18 \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY pyproject.toml README.md ./
+COPY src src
+RUN pip install --no-cache-dir --no-deps .
+CMD ["torparse", "--help"]
+
+FROM app AS test
+RUN pip install --no-cache-dir pytest
+COPY tests tests
+CMD ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
