@@ -116,6 +116,13 @@ class _Inflate:
         return out
 
 
+async def _hide_location(r: httpx.Response) -> None:
+    """httpx parses the redirect target even when it does not follow it, and raises on a
+    malformed one. The site would look unreachable although it answered."""
+    if "location" in r.headers:
+        r.extensions["location"] = r.headers.pop("location")
+
+
 async def fetch(url: str, proxy: str, *, max_bytes: int = 3_000_000, max_redirects: int = 5,
                 first_byte_s: float = 90, total_s: float = 180) -> Result:
     res = Result(final_url=url)
@@ -130,7 +137,8 @@ async def fetch(url: str, proxy: str, *, max_bytes: int = 3_000_000, max_redirec
         transport._pool._network_backend = backend  # httpx has no public way to set it
         async with (asyncio.timeout(first_byte_s) as timer,
                     httpx.AsyncClient(transport=transport, trust_env=False, timeout=total_s,
-                                      headers=HEADERS, follow_redirects=False) as client):
+                                      headers=HEADERS, follow_redirects=False,
+                                      event_hooks={"response": [_hide_location]}) as client):
             for _ in range(max_redirects + 1):
                 async with client.stream("GET", res.final_url) as r:
                     if not res.connected:
@@ -139,8 +147,11 @@ async def fetch(url: str, proxy: str, *, max_bytes: int = 3_000_000, max_redirec
                         timer.reschedule(asyncio.get_running_loop().time() + total_s - (time.monotonic() - t0))
                     res.status = r.status_code
                     res.headers = {k: v[:1000] for k, v in list(r.headers.items())[:60]}
-                    if r.status_code in REDIRECTS and "location" in r.headers:
-                        target = normalize(r.headers["location"], res.final_url)
+                    location = r.extensions.get("location")
+                    if location is not None:
+                        res.headers["location"] = location[:1000]
+                    if r.status_code in REDIRECTS and location is not None:
+                        target = normalize(location, res.final_url)
                         if target and onion_of(target) == onion:
                             res.final_url = target
                             continue

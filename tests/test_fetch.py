@@ -90,6 +90,14 @@ def test_redirects():
     assert r.skipped == "too many redirects" and len(tor.requests) == 6
 
 
+def test_malformed_redirect_is_an_answer():
+    # httpx fails on these by itself, which made sites that answer look unreachable
+    r, _ = get({"/": http(status="302 Found", Location="http:login"), "/login": http("in")})
+    assert r.connected and r.error is None and r.body == b"in"
+    r, _ = get(http(status="302 Found", Location="http://[bad"))
+    assert r.connected and r.error is None and r.skipped and r.headers["location"] == "http://[bad"
+
+
 def test_cookie_wall_on_redirect():
     async def site(path, w):
         head = tor_requests[-1][3]
