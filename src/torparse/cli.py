@@ -11,7 +11,7 @@ from typing import Annotated
 import psycopg
 import typer
 
-from . import __version__, budget, db, discover, frontier, parser_worker
+from . import __version__, budget, db, discover, frontier, parser_worker, pins
 from . import maintain as maintenance
 from .blobs import BlobStore
 from .crawler import Crawler, Limits
@@ -136,6 +136,50 @@ def target_list() -> None:
     typer.echo(" ".join(words) or "no targets: every site is crawled the same way")
 
 
+pin_app = typer.Typer(no_args_is_help=True, help="Big target sites that are crawled first and deepest")
+app.add_typer(pin_app, name="pin")
+
+
+def _pin(site: str, pin: str | None) -> None:
+    with psycopg.connect(load().database_url) as conn:
+        row = conn.execute("SELECT id, status FROM sites WHERE id::text = %s OR host = %s", (site, site)).fetchone()
+        if row is None or (pin == "on" and row[1] == "quarantined"):
+            typer.echo(f"{site}: {'no such site' if row is None else 'this site is quarantined'}", err=True)
+            raise typer.Exit(1)
+        n = pins.set_pin(conn, row[0], pin)
+    typer.echo(f"site {row[0]}: {pin or 'left to the rule'}" + (f", {n} stored pages will be parsed again" if n else ""))
+
+
+@pin_app.command("list")
+def pin_list() -> None:
+    """Pinned sites, chosen by the daily rule (auto) or by hand (on), and those never to pin (off)."""
+    with psycopg.connect(load().database_url) as conn:
+        rows = pins.pinned(conn)
+    for site_id, pin, strong, pages, urls, title in rows:
+        name = "".join(c for c in title or "" if c.isprintable())[:50]
+        typer.echo(f"{site_id:>7} {pin:4} {strong} of {pages} pages about the target, {urls} URLs  {name}")
+    if not rows:
+        typer.echo("nothing is pinned")
+
+
+@pin_app.command("on")
+def pin_on(site: Annotated[str, typer.Argument(help="site id or onion address")]) -> None:
+    """Pin a site by hand."""
+    _pin(site, "on")
+
+
+@pin_app.command("off")
+def pin_off(site: Annotated[str, typer.Argument(help="site id or onion address")]) -> None:
+    """Never pin a site, whatever the rule says."""
+    _pin(site, "off")
+
+
+@pin_app.command("auto")
+def pin_auto(site: Annotated[str, typer.Argument(help="site id or onion address")]) -> None:
+    """Forget the decision made by hand; the daily rule decides again."""
+    _pin(site, None)
+
+
 @app.command()
 def seed(words: Annotated[list[str] | None, typer.Argument(help="default: the targets")] = None) -> None:
     """Queue sites from Ahmia and, without words, from public onion directories (all through Tor)."""
@@ -192,6 +236,7 @@ def status() -> None:
             "sites down": "SELECT count(*) FROM sites WHERE status = 'down'",
             "about target": "SELECT count(*) FROM sites WHERE relevance = 2",
             "mention it": "SELECT count(*) FROM sites WHERE relevance = 1",
+            "pinned": "SELECT count(*) FROM sites WHERE tier = 4",
             "clones": "SELECT count(*) FROM sites WHERE clone_of IS NOT NULL",
             "quarantined": "SELECT count(*) FROM sites WHERE status = 'quarantined'",
             "dropped pages": "SELECT count(*) FROM urls WHERE last_error = 'quarantined page'",

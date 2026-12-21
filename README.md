@@ -67,6 +67,7 @@ Python 3.12+, asyncio, httpx, PostgreSQL 18, lxml, Docker Compose.
 ./tp check                        # database and Tor working? (wait a minute after the start)
 ./tp target add kazakhstan        # a ready-made set; or any words: ./tp target add uzbekistan phone:UZ
 ./tp seed                         # starting points (repeated daily)
+./tp pin list                     # big target sites, crawled first (chosen daily; or: pin on/off <id>)
 ./tp status                       # progress;  ./tp health  lists problems
 ```
 

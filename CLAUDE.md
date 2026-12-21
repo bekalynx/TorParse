@@ -26,6 +26,7 @@ maintain: disk budget, daily backup / seed / partitions, alerts in its log
 | `parse.py`, `entities.py` | pure functions: page -> facts, links, contacts |
 | `parser_worker.py`, `follow.py` | parse processes; relevance, clones, link following |
 | `targets.py` | target words, relevance, Kazakhstan preset |
+| `pins.py` | the rule that pins big target sites |
 | `budget.py`, `maintain.py` | disk budget and thinning; daily jobs, health |
 | `migrations/*.sql` | schema; includes the SQL function `enqueue()` and the `tiers` limits table |
 
@@ -43,10 +44,14 @@ month), `pages` (one row per distinct version of a URL, with first/last seen), `
 - A failure to connect is blamed on Tor, the site or one address (wrong port) in that order of
   checks; URLs of unreachable sites are kept and re-checked ever more rarely.
 - `Result.our_fault` (no files, no memory) must never count against a site.
-- Tiers: 3 about the target (20,000 URLs, depth 8), 2 mentions it or unknown (1,000, depth 3),
+- Tiers: 4 pinned (100,000 URLs, depth 10), 3 about the target (20,000 URLs, depth 8), 2 mentions it or unknown (1,000, depth 3),
   1 unrelated or clone (30, depth 1). When a site becomes relevant its pages are parsed again so
   that links skipped earlier are followed. Sites with under 15% relevant pages lose tier 3: spam
   farms list every city.
+- A site at its URL limit gets **no new URLs at all**, so new threads are missed. Big target sites are
+  therefore pinned daily by a rule (`pins.py`: 500+ target pages and 10%+ of all pages; released
+  below 5%; at most 10). `sites.pin`: `auto` by the rule, `on`/`off` by a person, which the rule
+  never changes (`./tp pin list|on|off|auto`). Pinning parses the stored pages again.
 - After changing parser output: raise `VERSION` in `parse.py`, then `./tp reparse`.
 - Never edit an applied migration; add a new file.
 - Docker: the `inside` network has no internet; only Tor containers do. Keep it that way. An alert

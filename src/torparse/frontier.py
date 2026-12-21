@@ -74,14 +74,14 @@ async def claim(conn: AsyncConnection, *, lease_s: float = 300,
                 max_attempts: int = MAX_ATTEMPTS, min_tier: int = 1) -> Claim | None:
     """Lease one of the longest-waiting ready sites and return its best URL, or None.
 
-    Sites about the target go first, but one claim in five starts from the other
+    Pinned sites, then sites about the target go first, but one claim in five starts from the other
     end: unrelated sites still move, and may turn out to be related.
 
     Use an autocommit connection, so each step commits by itself.
     lease_s must be longer than the slowest possible fetch. Attempts are counted
     here, so a page that keeps killing its worker is eventually given up.
     """
-    tiers = (3, 2, 1) if random.random() < 0.8 else (1, 2, 3)
+    tiers = (4, 3, 2, 1) if random.random() < 0.8 else (1, 2, 3, 4)
     while True:
         # Choose without locking, then lock just that row. Locking while scanning
         # (the usual SKIP LOCKED queue) can deadlock with enqueue(): rows that fail

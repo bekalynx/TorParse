@@ -10,7 +10,7 @@ from pathlib import Path
 
 import psycopg
 
-from . import budget, db, discover, parser_worker
+from . import budget, db, discover, parser_worker, pins
 from .blobs import BlobStore
 from .settings import Settings
 
@@ -84,6 +84,8 @@ class Maintainer:
             short = max(u.used - THIN_TO * u.budget, u.min_free * 1.3 - u.disk_free)
             budget.thin(conn, self.blobs, int(short))
         self._daily(conn, "partitions", lambda: db.ensure_partitions(conn))
+        if u.mode() == "ok":  # a pinned site needs space
+            self._daily(conn, "pins", lambda: pins.apply_rule(conn))
         if u.mode() != "paused":
             self._daily(conn, "backup", lambda: backup(self.s))
             self._daily(conn, "seed", lambda: asyncio.run(discover.seed(self.s)))

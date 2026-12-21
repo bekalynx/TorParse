@@ -9,6 +9,7 @@ import psycopg
 
 from .frontier import MATCHED_LINK, enqueue_args
 from .parse import Page
+from .pins import requeue_site
 from .targets import STRONG, Matcher
 from .urls import onion_of, origin, worth_following
 
@@ -29,13 +30,7 @@ def update_site(conn: psycopg.Connection, url_id: int, sha: bytes, page: Page, r
             if known is not None:
                 # The site may now be crawled deeper: look at the links of its known pages
                 # again. Queue rows before the site row, the same order as record_fetch().
-                conn.execute(
-                    "INSERT INTO parse_queue (url_id, blob_sha, base_url, content_type, status, first_seen, last_seen)"
-                    " SELECT p.url_id, p.blob_sha, p.base_url, p.content_type, p.status, p.first_seen, p.last_seen"
-                    " FROM pages p JOIN urls u ON u.id = p.url_id JOIN blobs b ON b.sha256 = p.blob_sha"
-                    " WHERE b.thinned_at IS NULL AND u.site_id = %s AND (p.url_id, p.blob_sha) <> (%s, %s) ORDER BY 1, 2"
-                    " ON CONFLICT (url_id, blob_sha) DO UPDATE SET attempts = 0, ready_at = '-infinity'",
-                    (site_id, url_id, sha))
+                requeue_site(conn, site_id, skip=(url_id, sha))
             conn.execute("UPDATE sites SET relevance = GREATEST(relevance, %s) WHERE id = %s", (relevance, site_id))
     if known == STRONG and sha[0] % 8 == 0:  # no need to count after every page
         update_focus(conn, site_id)
