@@ -67,8 +67,30 @@ services:
       timeout: 5s
       retries: 60
 
+  analysis:
+    <<: *common
+    profiles: [tools]
+    build: {context: ., target: analysis}
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cpus: 4
+    mem_limit: 8g
+    environment:
+      PGHOST: db
+      PGDATABASE: torparse
+      PGUSER: torparse_snapshot
+      PGPASSWORD: ${SNAPSHOT_PASSWORD:-}
+      MIN_FREE_GB: ${MIN_FREE_GB:-20}
+    volumes:
+      - "${DATA_DIR:-./data}/torparse/blobs:/archive/blobs:ro"
+      - "${DATA_DIR:-./data}/analysis:/analysis"
+
   migrate:
     <<: *app
+    environment:
+      <<: *app-env
+      SNAPSHOT_PASSWORD: ${SNAPSHOT_PASSWORD:-}
     build: {context: ., target: app}
     restart: "no"
     command: [torparse, migrate]

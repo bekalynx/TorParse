@@ -38,3 +38,16 @@ def ensure_partitions(conn: psycopg.Connection, months_ahead: int = 12) -> None:
             "CREATE TABLE IF NOT EXISTS {} PARTITION OF fetches FOR VALUES FROM ({}) TO ({})"
         ).format(sql.Identifier(f"fetches_{start:%Y_%m}"),
                  sql.Literal(start.isoformat()), sql.Literal(end.isoformat())))
+
+
+def provision_reader(conn: psycopg.Connection, password: str) -> None:
+    """Only the migration service has credentials for provisioning this role."""
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))
+        if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname='torparse_snapshot'").fetchone():
+            conn.execute("CREATE ROLE torparse_snapshot LOGIN")
+        verifier = conn.pgconn.encrypt_password(password.encode(), b"torparse_snapshot", b"scram-sha-256")
+        conn.execute(sql.SQL("ALTER ROLE torparse_snapshot PASSWORD {}").format(sql.Literal(verifier.decode())))
+        conn.execute("ALTER ROLE torparse_snapshot SET default_transaction_read_only = on")
+        conn.execute("GRANT USAGE ON SCHEMA public TO torparse_snapshot")
+        conn.execute("GRANT SELECT ON snapshot_pages TO torparse_snapshot")

@@ -1,3 +1,9 @@
+FROM python:3.12-slim-trixie AS analysis
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp PYTHONPATH=/app/src
+RUN pip install --no-cache-dir "psycopg[binary]>=3.2,<4" "zstandard>=0.22,<1" "duckdb>=1,<2" "polars>=1,<2" "pyarrow>=18"
+COPY src/torparse/__init__.py src/torparse/blobs.py src/torparse/snapshot.py /app/src/torparse/
+ENTRYPOINT ["python", "-m", "torparse.snapshot"]
+
 # One image for every TorParse service: Python, Tor and the PostgreSQL client tools.
 FROM python:3.15-slim-trixie AS app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp

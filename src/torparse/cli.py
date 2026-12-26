@@ -53,6 +53,8 @@ def migrate() -> None:
     """Create or upgrade the database schema."""
     with psycopg.connect(load().database_url) as conn:
         applied = db.migrate(conn)
+        if password := os.getenv("SNAPSHOT_PASSWORD"):
+            db.provision_reader(conn, password)
     typer.echo(f"applied: {', '.join(applied) or 'nothing, already up to date'}")
 
 

@@ -34,12 +34,16 @@ CONF
   umask 022
   echo "created .env"
 fi
+if ! grep -q '^SNAPSHOT_PASSWORD=.' .env; then
+  printf '\nSNAPSHOT_PASSWORD=%s\n' "$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')" >> .env
+fi
 DATA_DIR="$(sed -n 's/^DATA_DIR=//p' .env)"; DATA_DIR="${DATA_DIR:-./data}"
 # Create the folders first, or Docker would create them as root.
-mkdir -p "$DATA_DIR"/{postgres,torparse,tor1,tor2,tor3,tor4}
+mkdir -p "$DATA_DIR"/{analysis,postgres,torparse,tor1,tor2,tor3,tor4}
+mkdir -p "$DATA_DIR/torparse/blobs"
 chmod 700 "$DATA_DIR" "$DATA_DIR"/*/
 
-docker compose build migrate
+docker compose build migrate analysis
 if [ "${1:-}" = "--test" ]; then
   docker compose build test
   ok=0; docker compose run --rm test || ok=$?

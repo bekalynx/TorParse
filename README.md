@@ -93,3 +93,36 @@ scripts/dev_down.sh
 ```
 
 `CLAUDE.md` describes the design decisions that are easy to break.
+
+## Analysis snapshots (M8.1–M8.2)
+
+Run `./setup.sh --test` after upgrading. It adds SNAPSHOT_PASSWORD to .env, provisions
+a dedicated database reader and builds the on-demand analysis image. The database
+must be running for creation. The other commands work offline with the built image.
+
+```bash
+./tp snapshot create
+./tp snapshot list
+./tp snapshot info 1
+./tp snapshot verify 1
+```
+
+For optional weekly creation, use the host user's crontab with an absolute project path,
+for example `0 3 * * 0 /absolute/path/to/TorParse/tp snapshot create`.
+No schedule is installed automatically.
+
+Each numbered directory under DATA_DIR/analysis/snapshots contains info.json and
+pages.jsonl. The pilot selection follows scripts/archive_report.sql (latest parsed
+version per URL, non-clone and non-quarantined sites, available HTTP 200 bodies,
+300+ characters, no challenge or needs_js flag). This is a dataset for analysis,
+not a full archive backup. Metadata is streamed from one repeatable-read transaction.
+The database transaction ends before copying files. Each snapshot has a complete
+manifest. Compressed bodies are shared across snapshots under snapshots/objects,
+keyed by SHA-256. Keep this folder together with the manifests. Treat it as private
+raw data, including if a site is quarantined later. No redaction has run yet.
+
+Creation checks every body, including reused objects. On failure, rerun create.
+Verified copies can be reused after an interrupted run. Only complete snapshots
+receive a number. Verify checks the manifest digest, counts and referenced bodies.
+Analysis storage is separate from DISK_BUDGET_GB. Monitor its growth and inode use.
+MIN_FREE_GB applies to creation. There is no automatic deletion of old snapshots.
