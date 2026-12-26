@@ -126,3 +126,30 @@ Verified copies can be reused after an interrupted run. Only complete snapshots
 receive a number. Verify checks the manifest digest, counts and referenced bodies.
 Analysis storage is separate from DISK_BUDGET_GB. Monitor its growth and inode use.
 MIN_FREE_GB applies to creation. There is no automatic deletion of old snapshots.
+
+## Offline cleaning (M8.3)
+
+After setup, start with a pilot and check the printed report before the full run.
+
+```bash
+time ./tp clean 1 --limit 1000
+time ./tp clean 1
+```
+
+The clean service has no network or DB credentials. It reads snapshots read-only.
+Each run checks the manifest and SHA-256 of the input bodies it uses. The pilot
+takes the first N URL rows in manifest order (grouped by body hash, not a balanced sample).
+Results go under DATA_DIR/analysis/cleaned/1-v1-1000 or 1-v1-full. Each completed
+directory contains report.json and documents.jsonl.zst. Existing results are never
+overwritten. A failed run must be restarted. Allow space outside the crawler budget.
+
+Records retain URL and site IDs, timestamps and original lang. The new language field
+uses Lingua 2.1.1 in fast mode on up to 4000 characters, returning unknown below
+40 letters or 0.6 confidence. The report counts URLs, including repeated content.
+Quality flags mark short text (<300 characters), few letters (<35%) and likely
+encoding problems (>1% replacement characters). No rows are dropped. Repeated
+short lines within one page are collapsed. Cross-document deduplication comes later.
+
+Masking covers common web URLs, email addresses, @handles and long numbers in
+titles and text. It can miss sensitive information such as names and addresses.
+Treat outputs as private. Share only the aggregate report for troubleshooting.

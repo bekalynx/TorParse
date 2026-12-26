@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Run a torparse command inside Docker, e.g. ./tp status
 cd "$(dirname "$0")" || exit 1
+if [[ ${1:-} == clean ]]; then
+  shift
+  exec docker compose run --rm --no-deps --quiet-pull clean "$@"
+fi
 if [[ ${1:-} == snapshot ]]; then
   shift
   exec docker compose run --rm --no-deps --quiet-pull analysis "$@"

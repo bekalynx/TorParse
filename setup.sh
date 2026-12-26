@@ -40,7 +40,7 @@ fi
 DATA_DIR="$(sed -n 's/^DATA_DIR=//p' .env)"; DATA_DIR="${DATA_DIR:-./data}"
 # Create the folders first, or Docker would create them as root.
 mkdir -p "$DATA_DIR"/{analysis,postgres,torparse,tor1,tor2,tor3,tor4}
-mkdir -p "$DATA_DIR/torparse/blobs"
+mkdir -p "$DATA_DIR/torparse/blobs" "$DATA_DIR/analysis"/{snapshots,cleaned}
 chmod 700 "$DATA_DIR" "$DATA_DIR"/*/
 
 docker compose build migrate analysis

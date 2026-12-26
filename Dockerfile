@@ -1,7 +1,8 @@
 FROM python:3.12-slim-trixie AS analysis
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp PYTHONPATH=/app/src
-RUN pip install --no-cache-dir "psycopg[binary]>=3.2,<4" "zstandard>=0.22,<1" "duckdb>=1,<2" "polars>=1,<2" "pyarrow>=18"
-COPY src/torparse/__init__.py src/torparse/blobs.py src/torparse/snapshot.py /app/src/torparse/
+RUN pip install --no-cache-dir "psycopg[binary]>=3.2,<4" "zstandard>=0.22,<1" "duckdb>=1,<2" "polars>=1,<2" "pyarrow>=18" "lxml>=5,<7" "lingua-language-detector==2.1.1"
+COPY src/torparse/__init__.py src/torparse/blobs.py src/torparse/snapshot.py src/torparse/clean.py src/torparse/guard.py /app/src/torparse/
+RUN python -c "from torparse.clean import language; assert language('Қазақстан Республикасының мемлекеттік тілі қазақ тілі. Қазақстанның табиғаты өте әдемі.') == 'kk'"
 ENTRYPOINT ["python", "-m", "torparse.snapshot"]
 
 # One image for every TorParse service: Python, Tor and the PostgreSQL client tools.

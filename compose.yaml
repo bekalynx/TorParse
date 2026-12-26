@@ -5,18 +5,21 @@
 # the server's address. No port is published on the host.
 name: torparse
 
-x-common: &common
+x-base: &base
   user: "${RUN_UID:?run ./setup.sh first}:${RUN_GID:?run ./setup.sh first}"
   restart: unless-stopped
   init: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   ulimits: {nofile: 65536}
-  networks: [inside]
   cpu_shares: 256          # gives way to other containers when the machine is busy
   logging: &logging
     driver: json-file
     options: {max-size: 10m, max-file: "3"}
+
+x-common: &common
+  <<: *base
+  networks: [inside]
 
 x-app: &app
   <<: *common
@@ -70,6 +73,7 @@ services:
   analysis:
     <<: *common
     profiles: [tools]
+    image: torparse-analysis
     build: {context: ., target: analysis}
     restart: "no"
     read_only: true
@@ -85,6 +89,23 @@ services:
     volumes:
       - "${DATA_DIR:-./data}/torparse/blobs:/archive/blobs:ro"
       - "${DATA_DIR:-./data}/analysis:/analysis"
+
+  clean:
+    <<: *base
+    network_mode: none
+    profiles: [tools]
+    image: torparse-analysis
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cpus: 4
+    mem_limit: 8g
+    entrypoint: [python, -m, torparse.clean]
+    environment:
+      MIN_FREE_GB: ${MIN_FREE_GB:-20}
+    volumes:
+      - "${DATA_DIR:-./data}/analysis/snapshots:/snapshots:ro"
+      - "${DATA_DIR:-./data}/analysis/cleaned:/cleaned"
 
   migrate:
     <<: *app
