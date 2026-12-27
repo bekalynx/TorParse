@@ -157,6 +157,30 @@ services:
       - "${DATA_DIR:-./data}/analysis/datasets:/datasets:ro"
       - "${DATA_DIR:-./data}/analysis/reports:/reports"
 
+  embed:
+    <<: *base
+    profiles: [tools]
+    image: torparse-embeddings
+    build: {context: ., target: embeddings}
+    network_mode: none
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cpus: 8
+    mem_limit: 24g
+    environment:
+      MIN_FREE_GB: ${MIN_FREE_GB:-20}
+    volumes:
+      - "${DATA_DIR:-./data}/analysis/datasets:/datasets:ro"
+      - "${DATA_DIR:-./data}/analysis/embeddings:/embeddings"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
   migrate:
     <<: *app
     environment:

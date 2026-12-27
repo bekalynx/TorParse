@@ -1,0 +1,401 @@
+"""M9: resumable, offline dense retrieval over M8.5 nonempty representatives."""
+
+import argparse
+import fcntl
+import heapq
+import json
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from itertools import batched, islice
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+
+from . import export
+from .snapshot import checksum, reserve
+
+MODEL = "intfloat/multilingual-e5-base"
+REVISION = "d13f1b27baf31030b7fd040960d60d909913633f"
+MODEL_DIR = Path("/model")
+DIM = 768
+WINDOW, OVERLAP, SHARD = 448, 64, 256
+DTYPE = np.dtype(
+    [
+        ("group", "<i8"),
+        ("site", "<i8"),
+        ("row", "<i8"),
+        ("start", "<i8"),
+        ("end", "<i8"),
+        ("vector", "<f2", DIM),
+    ]
+)
+
+
+def download():
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(
+        MODEL,
+        revision=REVISION,
+        local_dir=MODEL_DIR,
+        allow_patterns=["model.safetensors", "*.json", "sentencepiece.bpe.model"],
+    )
+    for name in ("model.safetensors", "tokenizer.json", "config.json"):
+        if not (MODEL_DIR / name).is_file():
+            raise RuntimeError(f"missing model artifact {name}")
+
+
+class Encoder:
+    def __init__(self, device, folder=MODEL_DIR):
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+
+        self.device = device
+        self.tokenizer = AutoTokenizer.from_pretrained(folder, local_files_only=True, use_fast=True)
+        self.model = (
+            AutoModel.from_pretrained(
+                folder,
+                local_files_only=True,
+                use_safetensors=True,
+                dtype=torch.float16 if device.startswith("cuda") else torch.float32,
+                attn_implementation="eager",
+            )
+            .to(device)
+            .eval()
+        )
+        if not self.tokenizer.is_fast or self.model.config.hidden_size != DIM:
+            raise ValueError("unexpected tokenizer or model dimensions")
+
+    def windows(self, text):
+        tok = self.tokenizer
+        result = tok(
+            text, add_special_tokens=False, truncation=False, return_offsets_mapping=True, verbose=False
+        )
+        tokens, offsets = result["input_ids"], result["offset_mapping"]
+        prefix = tok.encode("passage: ", add_special_tokens=False)
+        if not tokens:
+            raise ValueError("nonempty document produced no tokens")
+        for i in range(0, len(tokens), WINDOW - OVERLAP):
+            ids = tok.build_inputs_with_special_tokens(prefix + tokens[i : i + WINDOW])
+            yield ids, offsets[i][0], offsets[min(i + WINDOW, len(tokens)) - 1][1]
+            if i + WINDOW >= len(tokens):
+                break
+
+    def encode(self, sequences):
+        import torch
+
+        padded = self.tokenizer.pad({"input_ids": sequences}, padding=True, return_tensors="pt")
+        ids, mask = padded["input_ids"].to(self.device), padded["attention_mask"].to(self.device)
+        with torch.inference_mode():
+            hidden = self.model(input_ids=ids, attention_mask=mask).last_hidden_state
+            mean = (hidden.float() * mask.unsqueeze(-1)).sum(1) / mask.sum(1, keepdim=True)
+            vectors = torch.nn.functional.normalize(mean, dim=1).cpu().numpy()
+        if not np.isfinite(vectors).all() or (np.linalg.norm(vectors, axis=1) < 0.99).any():
+            raise ValueError("invalid model output")
+        return vectors
+
+    def query(self, text):
+        ids = self.tokenizer.encode("query: " + text, verbose=False)
+        if len(ids) > 512:
+            raise ValueError("query exceeds 512 tokens")
+        return self.encode([ids])[0]
+
+
+def devices():
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable in embed container")
+    return [f"cuda:{i}" for i in range(torch.cuda.device_count())]
+
+
+def check():
+    import torch
+
+    for device in devices():
+        model = Encoder(device)
+        vec = model.query("Прогноз погоды")
+        inputs = [next(model.windows(t))[0] for t in ("Weather forecast for tomorrow", "Recipes for pasta")]
+        scores = model.encode(inputs) @ vec
+        print(device, torch.cuda.get_device_name(device), "weather / pasta:", scores.tolist())
+        if scores[0] <= scores[1]:
+            raise RuntimeError("multilingual smoke test failed")
+        del model
+
+
+def documents(folder):
+    urls = pq.read_table(
+        folder / "urls.parquet",
+        columns=["url_id", "site_id"],
+        filters=[("is_canonical", "=", True), ("match", "!=", "empty")],
+    )
+    sites = dict(zip(urls["url_id"].to_pylist(), urls["site_id"].to_pylist(), strict=True))
+    offset = 0
+    for batch in pq.ParquetFile(folder / "texts.parquet").iter_batches(
+        batch_size=256, columns=["exact_url_id", "clean_text"]
+    ):
+        for uid, text in zip(*[col.to_pylist() for col in batch.columns], strict=True):
+            if uid in sites:
+                yield uid, sites.pop(uid), offset, text
+            offset += 1
+    if sites:
+        raise ValueError("missing canonical texts")
+
+
+def save_shard(model, docs, batch_size, path, minimum):
+    def chunks():
+        for uid, site, row, text in docs:
+            for ids, start, end in model.windows(text):
+                yield (uid, site, row, start, end), ids
+
+    tmp = path.with_suffix(".part")
+    count = 0
+    with tmp.open("wb") as stream:
+        for group in batched(chunks(), batch_size):
+            meta, inputs = zip(*group, strict=True)
+            vectors = model.encode(list(inputs))
+            data = np.empty(len(group), dtype=DTYPE)
+            for i, (fields, vector) in enumerate(zip(meta, vectors, strict=True)):
+                data[i] = (*fields, vector)
+            if count % 1024 == 0:
+                reserve(path.parent, minimum + data.nbytes)
+            data.tofile(stream)
+            count += len(group)
+    if count < len(docs):
+        raise ValueError("incomplete shard")
+    tmp.replace(path)
+    return {"file": path.name, "chunks": count, "documents": len(docs), "sha256": checksum(path)}
+
+
+def atomic_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(path)
+
+
+def valid(path, entry):
+    return (
+        path.is_file()
+        and path.stat().st_size == entry["chunks"] * DTYPE.itemsize
+        and checksum(path) == entry["sha256"]
+    )
+
+
+def build(folder, info, dest, limit, models, batch_size, minimum):
+    total = min(limit or info["nonempty_groups"], info["nonempty_groups"])
+    if not total:
+        raise ValueError("no nonempty groups")
+    dest.mkdir(parents=True, exist_ok=True)
+    config = {
+        "version": 1,
+        "model": MODEL,
+        "revision": REVISION,
+        "files": info["files"],
+        "limit": limit,
+        "snapshot": info["snapshot"],
+        "window": WINDOW,
+        "overlap": OVERLAP,
+        "dimensions": DIM,
+        "shard": SHARD,
+    }
+    start = time.monotonic()
+    with (dest / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cfg = dest / "config.json"
+        if cfg.exists() and json.loads(cfg.read_text()) != config:
+            raise ValueError("incompatible index or dataset")
+        atomic_json(cfg, config)
+        entries = []
+        done = 0
+        docs = islice(documents(folder), total)
+        with ThreadPoolExecutor(max_workers=len(models)) as pool:
+            for wave in batched(enumerate(batched(docs, SHARD)), len(models)):
+                jobs = []
+                for model, (n, part) in zip(models, wave, strict=False):
+                    path = dest / f"{n:06}.bin"
+                    meta = path.with_suffix(".json")
+                    old = json.loads(meta.read_text()) if meta.exists() else None
+                    if (
+                        old
+                        and old["file"] == path.name
+                        and old["documents"] == len(part)
+                        and valid(path, old)
+                    ):
+                        entries.append(old)
+                    else:
+                        if (dest / "index.json").exists():
+                            raise ValueError("completed index damaged")
+                        jobs.append((meta, pool.submit(save_shard, model, part, batch_size, path, minimum)))
+                for meta, job in jobs:
+                    entry = job.result()
+                    atomic_json(meta, entry)
+                    entries.append(entry)
+                done += sum(len(part) for _, part in wave)
+                print(
+                    f"{done}/{total} documents, {sum(e['chunks'] for e in entries)} chunks, "
+                    f"{time.monotonic() - start:.1f}s",
+                    flush=True,
+                )
+        if done != total:
+            raise ValueError("document count mismatch")
+        result = {
+            **config,
+            "documents": done,
+            "chunks": sum(e["chunks"] for e in entries),
+            "shards": sorted(entries, key=lambda e: e["file"]),
+        }
+        atomic_json(dest / "index.json", result)
+        return result
+
+
+def rank(dest, index, query, k):
+    """Exact scan of normalized FP16 vectors. Return the best passage per group."""
+    best = []
+    for entry in index["shards"]:
+        path = dest / entry["file"]
+        if not valid(path, entry):
+            raise ValueError(f"index checksum mismatch: {path.name}")
+        data = np.memmap(path, dtype=DTYPE, mode="r")
+        scores = np.empty(len(data), dtype="f4")
+        for start in range(0, len(data), 8192):
+            part = data[start : start + 8192]
+            scores[start : start + len(part)] = part["vector"].astype(np.float32) @ query
+        # Each document is contiguous and belongs to exactly one shard.
+        ends = np.flatnonzero(data["group"][1:] != data["group"][:-1]) + 1
+        begin = 0
+        for end in [*ends, len(data)]:
+            i = begin + int(scores[begin:end].argmax())
+            begin = end
+            item = data[i]
+            hit = (
+                float(scores[i]),
+                int(item["group"]),
+                int(item["site"]),
+                int(item["row"]),
+                int(item["start"]),
+                int(item["end"]),
+            )
+            heapq.heappush(best, hit)
+            if len(best) > k:
+                heapq.heappop(best)
+    return sorted(best, reverse=True)
+
+
+def snippet(file, hit):
+    score, uid, site, row, start, end = hit
+    for i in range(file.num_row_groups):
+        size = file.metadata.row_group(i).num_rows
+        if row < size:
+            table = file.read_row_group(i, columns=["exact_url_id", "clean_text"])
+            if table["exact_url_id"][row].as_py() != uid:
+                raise ValueError("passage does not match document")
+            text = table["clean_text"][row].as_py()[start:end]
+            return {
+                "score": round(score, 5),
+                "group": uid,
+                "site": site,
+                "start": start,
+                "end": end,
+                "excerpt": " ".join(text.split())[:300],
+            }
+        row -= size
+    raise ValueError("missing document")
+
+
+def validate(index, info, limit):
+    total = min(info["nonempty_groups"], limit or info["nonempty_groups"])
+    expected = {
+        "version": 1,
+        "model": MODEL,
+        "revision": REVISION,
+        "files": info["files"],
+        "snapshot": info["snapshot"],
+        "limit": limit,
+        "window": WINDOW,
+        "overlap": OVERLAP,
+        "dimensions": DIM,
+        "shard": SHARD,
+        "documents": total,
+    }
+    if any(index.get(k) != v for k, v in expected.items()):
+        raise ValueError("incompatible index")
+    entries = index["shards"]
+    if len(entries) != (total + SHARD - 1) // SHARD or sum(e["chunks"] for e in entries) != index["chunks"]:
+        raise ValueError("incomplete index")
+    for i, entry in enumerate(entries):
+        if (
+            entry["file"] != f"{i:06}.bin"
+            or entry["documents"] != min(SHARD, total - SHARD * i)
+            or entry["chunks"] < entry["documents"]
+        ):
+            raise ValueError(f"bad shard metadata {i}")
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(prog="./tp embed")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("download")
+    sub.add_parser("check")
+    for name in ("build", "search", "verify"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("snapshot", type=int)
+        cmd.add_argument("--limit", type=int)
+        if name == "search":
+            cmd.add_argument("query")
+            cmd.add_argument("--top", type=int, default=5)
+        if name == "build":
+            cmd.add_argument("--batch", type=int, default=16)
+    args = parser.parse_args()
+    if args.action == "download":
+        download()
+        return
+    if args.action == "check":
+        check()
+        return
+    if args.snapshot < 1 or (args.limit is not None and args.limit < 1):
+        parser.error("snapshot and limit must be positive")
+    if not 1 <= getattr(args, "batch", 1) <= 256 or not 1 <= getattr(args, "top", 1) <= 100:
+        parser.error("batch must be 1..256 and top 1..100")
+    folder = export.dataset(Path("/datasets"), args.snapshot, None)
+    dest = Path("/embeddings") / f"{args.snapshot}-e5-v1-{args.limit or 'full'}"
+    try:
+        print("Checking Parquet files...", flush=True)
+        info = export.verify(folder, args.snapshot, None)
+        if args.action == "build":
+            cards = devices()
+            print(f"Loading {MODEL} on {cards}", flush=True)
+            models = [Encoder(d) for d in cards]
+            result = build(
+                folder,
+                info,
+                dest,
+                args.limit,
+                models,
+                args.batch,
+                int(float(os.getenv("MIN_FREE_GB", "20")) * 1024**3),
+            )
+            print(f"indexed {result['documents']} documents, {result['chunks']} vectors")
+            return
+        index = json.loads((dest / "index.json").read_text())
+        validate(index, info, args.limit)
+        if args.action == "verify":
+            for n, entry in enumerate(index["shards"]):
+                if entry["file"] != f"{n:06}.bin" or not valid(dest / entry["file"], entry):
+                    raise ValueError(f"bad shard {n}")
+            print(f"verified {index['documents']} documents, {index['chunks']} vectors")
+            return
+        if not args.query.strip():
+            parser.error("empty query")
+        query = Encoder(devices()[0]).query(args.query)
+        file = pq.ParquetFile(folder / "texts.parquet")
+        for hit in rank(dest, index, query, args.top):
+            print(json.dumps(snippet(file, hit), ensure_ascii=False))
+    except (OSError, KeyError, ValueError, RuntimeError) as exc:
+        parser.exit(1, f"embed failed: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

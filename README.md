@@ -240,3 +240,47 @@ Language counts use one representative per nonempty group. A group matches the
 target if any member has relevance 2. This is keyword evidence only. The token
 figures assume two or four characters per token. The vector estimate assumes one
 1024-dimensional FP16 vector per nonempty group, excluding chunks and indexes.
+
+## M9 · multilingual semantic search
+
+M9 is optional. After M8.5, use the server with NVIDIA Container Toolkit.
+The setup step builds a separate GPU image (allow several GB for CUDA and weights).
+It downloads the pinned intfloat/multilingual-e5-base revision from Hugging Face.
+Only public weights, tokenizer and configuration are needed. The runtime has no network,
+database credentials or raw archive mount. It sees datasets read-only and writes to
+DATA_DIR/analysis/embeddings. The default collector setup does not build M9.
+
+```bash
+./tp embed setup
+./tp embed check
+time ./tp embed build 1 --limit 1000
+./tp embed verify 1 --limit 1000
+./tp embed search 1 --limit 1000 --top 5 'прогноз погоды'
+```
+
+Check runs inference on every visible GPU. The pilot reads the first 1000 nonempty
+representatives of the full Parquet export in file order. It is a throughput test,
+not a balanced sample. Compare the printed scores and check retrieval manually.
+For the complete dataset run inside tmux on the server:
+
+```bash
+time ./tp embed build 1
+./tp embed verify 1
+./tp embed search 1 'образование и университеты в Казахстане'
+```
+
+Each GPU handles a separate shard of up to 256 documents. Default batch size is 16
+passages per GPU. Repeat the build command to resume after interruption, optionally
+adding --batch 8 if GPU memory is tight. Completed shards are checked before reuse.
+Pilot and full runs are separate. Only completed indexes support search.
+A model or dataset change requires a new compatible index directory.
+
+Passages cover 448 content tokens with 64 tokens of overlap. The encoder uses E5
+query/passage prefixes, attention-mask mean pooling and normalized 768-dimensional
+FP16 vectors. Each chunk costs 1576 bytes including IDs and character offsets.
+Storage is outside the crawler budget. The M8.6 planning estimate assumed 1024
+dimensions and a single vector per group, so use actual M9 chunk counts instead.
+Search checks file hashes and scans all vectors on CPU for exact dot-product ranking
+of stored vectors. It returns the best passage per group with a short excerpt.
+This favors simple verification over low latency. Scores are not probabilities.
+Excerpts may still contain sensitive information. Keep results and indexes private.

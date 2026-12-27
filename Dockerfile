@@ -6,7 +6,16 @@ RUN python -c "from torparse.clean import language; assert language('Қазақ�
 RUN python -m torparse.export --help >/dev/null && python -m torparse.report --help >/dev/null
 ENTRYPOINT ["python", "-m", "torparse.snapshot"]
 
-# One image for every TorParse service: Python, Tor and the PostgreSQL client tools.
+# Optional M9 build. Only public model artifacts are downloaded at build time.
+FROM analysis AS embeddings
+RUN pip install --no-cache-dir torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
+RUN pip install --no-cache-dir transformers==4.57.6 sentencepiece numpy
+COPY src/torparse/embed.py /app/src/torparse/
+RUN python -m torparse.embed download
+ENV HF_HUB_OFFLINE=1 HF_HOME=/tmp/hf TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=2
+ENTRYPOINT ["python", "-m", "torparse.embed"]
+
+# Collector services: Python, Tor and the PostgreSQL client tools.
 FROM python:3.15-slim-trixie AS app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
 # pg_dump must not be older than the server (18), so it comes from PostgreSQL's own repository.
