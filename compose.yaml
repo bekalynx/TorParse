@@ -142,6 +142,21 @@ services:
       - "${DATA_DIR:-./data}/analysis/dedup:/dedup:ro"
       - "${DATA_DIR:-./data}/analysis/datasets:/datasets"
 
+  report:
+    <<: *base
+    network_mode: none
+    profiles: [tools]
+    image: torparse-analysis
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cpus: 4
+    mem_limit: 8g
+    entrypoint: [python, -m, torparse.report]
+    volumes:
+      - "${DATA_DIR:-./data}/analysis/datasets:/datasets:ro"
+      - "${DATA_DIR:-./data}/analysis/reports:/reports"
+
   migrate:
     <<: *app
     environment:

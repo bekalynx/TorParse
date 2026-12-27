@@ -226,3 +226,17 @@ WHERE u.is_canonical AND NOT g.is_empty AND g.target_urls > 0;
 
 Run tests/test_export.py with Python 3.12 and the analysis dependencies installed.
 The test module skips in the collector image without PyArrow and DuckDB.
+
+## Offline aggregate report (M8.6)
+
+After export, run `./tp report 1` for the full dataset or
+`./tp report 1 --limit 10000` for an existing 10000-row pilot.
+The command verifies all three Parquet files and writes report.html and report.json
+under DATA_DIR/analysis/reports/1-v1-full or 1-v1-10000. Rerunning refreshes the two
+reports. No database, network connection or GPU is required. Open the HTML locally.
+It contains aggregate counts only, with no document excerpts or external assets.
+
+Language counts use one representative per nonempty group. A group matches the
+target if any member has relevance 2. This is keyword evidence only. The token
+figures assume two or four characters per token. The vector estimate assumes one
+1024-dimensional FP16 vector per nonempty group, excluding chunks and indexes.
