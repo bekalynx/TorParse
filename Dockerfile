@@ -12,7 +12,12 @@ RUN pip install --no-cache-dir torch==2.7.1 --index-url https://download.pytorch
 RUN pip install --no-cache-dir transformers==4.57.6 sentencepiece numpy
 COPY src/torparse/embed.py /app/src/torparse/
 RUN python -m torparse.embed download
+# The downloader uses umask 077 as root. Compose runs with the host user's UID.
+# Expose only the public model artifacts, leaving the download cache private.
+RUN chmod 0755 /model && chmod 0644 /model/*.json /model/model.safetensors /model/sentencepiece.bpe.model
 ENV HF_HUB_OFFLINE=1 HF_HOME=/tmp/hf TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=2
+USER 65534:65534
+RUN python -c "from torparse.embed import Encoder; Encoder('cpu').query('hello')"
 ENTRYPOINT ["python", "-m", "torparse.embed"]
 
 # Collector services: Python, Tor and the PostgreSQL client tools.
