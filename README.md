@@ -284,3 +284,13 @@ Search checks file hashes and scans all vectors on CPU for exact dot-product ran
 of stored vectors. It returns the best passage per group with a short excerpt.
 This favors simple verification over low latency. Scores are not probabilities.
 Excerpts may still contain sensitive information. Keep results and indexes private.
+
+### Search previews
+
+Search considers the best passage per group and reads up to max(50, 4 × top)
+candidates. It shows a 300-character window near query terms and suppresses
+identical previews after case, spacing and punctuation normalization. There may
+be fewer than top distinct results. Add `--hybrid` to boost candidates by 0.025
+per distinct matched term (up to three). Long Russian words use a six-character
+prefix heuristic. The displayed score is still the raw vector dot product.
+This reranks semantic candidates only. It does not search every passage by keyword.

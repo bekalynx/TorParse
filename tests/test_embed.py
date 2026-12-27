@@ -28,7 +28,7 @@ def test_resume_and_rank(tmp_path, monkeypatch):
     assert index["documents"] == 1 and index["chunks"] == 2
     hits = embed.rank(dest, index, Toy().encode([[0], [1]])[1], 5)
     assert len(hits) == 1 and hits[0][1] == 8 and hits[0][0] == 1
-    assert embed.snippet(pq.ParquetFile(folder / "texts.parquet"), hits[0])["start"] == 6
+    assert embed.snippets(pq.ParquetFile(folder / "texts.parquet"), hits, "")[0]["start"] == 6
     (dest / "index.json").unlink()
     assert embed.build(folder, info, dest, None, [None], 1, 0) == index
     (dest / "000000.bin").write_bytes(b"corrupt")
@@ -85,3 +85,17 @@ def test_cpu_encoder(tmp_path):
     vecs = encoder.encode([chunks[0][0], chunks[-1][0]])
     assert vecs.shape == (2, 768) and np.allclose(np.linalg.norm(vecs, axis=1), 1)
     assert np.isfinite(encoder.query("hello world")).all()
+
+
+def test_search_repetition_and_query_context():
+    query = "Экономика Казахстана"
+    preview, n = embed.excerpt("Объявление " * 55 + "Данные об экономике Казахстана за год", query)
+    assert "экономике Казахстана" in preview and n == 2
+    rows = [
+        {"score": 0.83, "excerpt": "Один и тот же баннер!", "term_matches": 0},
+        {"score": 0.82, "excerpt": "один и тот же баннер", "term_matches": 0},
+        {"score": 0.81, "excerpt": preview, "term_matches": n},
+        {"score": 0.80, "excerpt": "International trade", "term_matches": 0},
+    ]
+    assert embed.select_results(rows, 3) == [rows[0], rows[2], rows[3]]
+    assert embed.select_results(rows, 2, True) == [rows[2], rows[0]]

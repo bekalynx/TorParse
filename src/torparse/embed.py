@@ -5,6 +5,7 @@ import fcntl
 import heapq
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import batched, islice
@@ -283,25 +284,75 @@ def rank(dest, index, query, k):
     return sorted(best, reverse=True)
 
 
-def snippet(file, hit):
-    score, uid, site, row, start, end = hit
+def terms(text):
+    # Approximate word families using six-letter Russian prefixes.
+    for word in re.finditer(r"\w+", text):
+        token = word.group().casefold()
+        if len(token) >= 3:
+            yield token, word.start()
+
+
+def excerpt(text, query):
+    """Prefer a window covering multiple query terms, even late in a passage."""
+    text = " ".join(text.split())
+    wanted = {word for word, _ in terms(query)}
+    prefixes = {w[:6] for w in wanted if len(w) >= 7 and "а" <= w[0] <= "я"}
+    hits = [(word, pos) for word, pos in terms(text) if word in wanted or word[:6] in prefixes]
+
+    def coverage(start):
+        return len({w[:6] if w[:6] in prefixes else w for w, pos in hits if start <= pos < start + 300})
+
+    starts = [max(0, min(pos - 60, len(text) - 300)) for _, pos in hits]
+    start = max(starts, key=coverage, default=0)
+    return text[start : start + 300], coverage(start)
+
+
+def snippets(file, hits, query):
+    """Read each required Parquet row group once, then restore semantic order."""
+    ordered = sorted(enumerate(hits), key=lambda pair: pair[1][3])
+    results = [None] * len(hits)
+    cursor = base = 0
     for i in range(file.num_row_groups):
-        size = file.metadata.row_group(i).num_rows
-        if row < size:
+        if cursor == len(ordered):
+            break
+        stop = base + file.metadata.row_group(i).num_rows
+        if ordered[cursor][1][3] < stop:
             table = file.read_row_group(i, columns=["exact_url_id", "clean_text"])
-            if table["exact_url_id"][row].as_py() != uid:
-                raise ValueError("passage does not match document")
-            text = table["clean_text"][row].as_py()[start:end]
-            return {
-                "score": round(score, 5),
-                "group": uid,
-                "site": site,
-                "start": start,
-                "end": end,
-                "excerpt": " ".join(text.split())[:300],
-            }
-        row -= size
-    raise ValueError("missing document")
+            while cursor < len(ordered) and ordered[cursor][1][3] < stop:
+                idx, (score, uid, site, row, start, end) = ordered[cursor]
+                if table["exact_url_id"][row - base].as_py() != uid:
+                    raise ValueError("passage does not match document")
+                text = table["clean_text"][row - base].as_py()[start:end]
+                preview, matches = excerpt(text, query)
+                results[idx] = {
+                    "score": round(score, 5),
+                    "group": uid,
+                    "site": site,
+                    "start": start,
+                    "end": end,
+                    "excerpt": preview,
+                    "term_matches": matches,
+                }
+                cursor += 1
+        base = stop
+    if cursor != len(ordered):
+        raise ValueError("missing document")
+    return results
+
+
+def select_results(rows, top, hybrid=False):
+    if hybrid:
+        rows = sorted(rows, key=lambda row: row["score"] + 0.025 * min(row["term_matches"], 3), reverse=True)
+    seen = set()
+    selected = []
+    for row in rows:
+        key = " ".join(re.findall(r"\w+", row["excerpt"].casefold()))
+        if key and key not in seen:
+            seen.add(key)
+            selected.append(row)
+            if len(selected) == top:
+                break
+    return selected
 
 
 def validate(index, info, limit):
@@ -346,6 +397,9 @@ def main():
         if name == "search":
             cmd.add_argument("query")
             cmd.add_argument("--top", type=int, default=5)
+            cmd.add_argument(
+                "--hybrid", action="store_true", help="boost query word matches in candidate passages"
+            )
         if name == "build":
             cmd.add_argument("--batch", type=int, default=16)
     args = parser.parse_args()
@@ -391,8 +445,10 @@ def main():
             parser.error("empty query")
         query = Encoder(devices()[0]).query(args.query)
         file = pq.ParquetFile(folder / "texts.parquet")
-        for hit in rank(dest, index, query, args.top):
-            print(json.dumps(snippet(file, hit), ensure_ascii=False))
+        hits = rank(dest, index, query, max(50, args.top * 4))
+        rows = snippets(file, hits, args.query)
+        for row in select_results(rows, args.top, args.hybrid):
+            print(json.dumps(row, ensure_ascii=False))
     except (OSError, KeyError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"embed failed: {exc}\n")
 
