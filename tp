@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run a torparse command inside Docker, e.g. ./tp status
 cd "$(dirname "$0")" || exit 1
-if [[ ${1:-} == clean || ${1:-} == dedup ]]; then
+if [[ ${1:-} == clean || ${1:-} == dedup || ${1:-} == export ]]; then
   service="$1"
   shift
   exec docker compose run --rm --no-deps --quiet-pull "$service" "$@"

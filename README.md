@@ -186,3 +186,43 @@ Texts below 300 characters, outside 60–50000 words or below 50 distinct shingl
 exact matching only. Template IDs flag identical opening and closing lines of at least
 20 characters on five or more distinct texts with at least three lines. This heuristic
 does not merge groups. Review results before using representatives for inference.
+
+## Offline Parquet export (M8.5)
+
+Run after the matching dedup run is complete. The pilot uses the full M8.3 file and
+requires the M8.4 pilot with the same limit. It checks the entire compressed input.
+Neither input is modified. The export service runs without network or DB credentials.
+
+```bash
+time ./tp export 1 --limit 10000
+./tp export verify 1 --limit 10000
+time ./tp export 1
+./tp export verify 1
+```
+
+Outputs under DATA_DIR/analysis/datasets/1-v1-{10000,full} are published on success.
+Existing datasets are never replaced. report.json includes input hashes, Parquet row
+counts, file sizes and checksums. Verify checks the output files against this report.
+The mapping stays in RAM and text is processed in batches. Keep free space above
+MIN_FREE_GB. Outputs remain sensitive even after pattern masking.
+
+- urls.parquet retains the original per-URL metadata, title, language, flags, mask
+  counts and M8.4 mapping. Timestamps use UTC.
+- texts.parquet stores cleaned text once per exact_url_id. Near matches retain their
+  own text. Empty records remain separate, in line with M8.4.
+- groups.parquet contains one row per duplicate_group, including member and site counts,
+  target_urls and is_empty. IDs apply within one dataset only.
+
+Example DuckDB query inside the dataset directory for representatives of nonempty
+groups with at least one target member, including groups with a non-target representative:
+
+```sql
+SELECT u.url_id, u.language, g.target_urls, t.clean_text
+FROM 'groups.parquet' g
+JOIN 'urls.parquet' u USING (duplicate_group)
+JOIN 'texts.parquet' t USING (exact_url_id, text_sha256)
+WHERE u.is_canonical AND NOT g.is_empty AND g.target_urls > 0;
+```
+
+Run tests/test_export.py with Python 3.12 and the analysis dependencies installed.
+The test module skips in the collector image without PyArrow and DuckDB.
