@@ -153,3 +153,36 @@ short lines within one page are collapsed. Cross-document deduplication comes la
 Masking covers common web URLs, email addresses, @handles and long numbers in
 titles and text. It can miss sensitive information such as names and addresses.
 Treat outputs as private. Share only the aggregate report for troubleshooting.
+
+## Offline deduplication (M8.4)
+
+Run after a full M8.3 clean. No GPU, network, database or live archive access is needed.
+
+```bash
+time ./tp dedup 1 --limit 10000
+./tp dedup report 1 --limit 10000
+time ./tp dedup 1
+./tp dedup report 1
+```
+
+The pilot reads the first N rows of cleaned/1-v1-full, checking the whole file checksum.
+The full run starts fresh. Results in DATA_DIR/analysis/dedup/1-v1-{10000,full}
+include report.json and groups.jsonl.zst. Only the report command prints language
+breakdowns. Completed directories cannot be overwritten. Temporary work files
+include 8 bytes per distinct five-word shingle per indexed representative plus
+SQLite metadata. Keep several GB free above MIN_FREE_GB. A failed run must restart.
+
+Join the mapping to M8.3 by url_id within the same snapshot. duplicate_group is the
+representative URL ID (first matching row in input order). exact_url_id points to
+the first identical masked clean_text. Empty rows stay separate and have null similarity.
+Use nonempty_groups for the count of candidate texts. Exact matches can hide differences
+removed by masking. target_groups counts groups with any target member. Language counts
+are per language and a group can occur in several languages.
+
+Near matches use one-permutation MinHash LSH (8 bands of 8 bins, first representative
+per bucket), then require Jaccard >= 0.90 against the representative's hashed five-word
+sets. Similarity is relative to that representative. Candidate search can miss matches.
+Texts below 300 characters, outside 60–50000 words or below 50 distinct shingles use
+exact matching only. Template IDs flag identical opening and closing lines of at least
+20 characters on five or more distinct texts with at least three lines. This heuristic
+does not merge groups. Review results before using representatives for inference.

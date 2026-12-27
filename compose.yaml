@@ -107,6 +107,23 @@ services:
       - "${DATA_DIR:-./data}/analysis/snapshots:/snapshots:ro"
       - "${DATA_DIR:-./data}/analysis/cleaned:/cleaned"
 
+  dedup:
+    <<: *base
+    network_mode: none
+    profiles: [tools]
+    image: torparse-analysis
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cpus: 4
+    mem_limit: 8g
+    entrypoint: [python, -m, torparse.dedup]
+    environment:
+      MIN_FREE_GB: ${MIN_FREE_GB:-20}
+    volumes:
+      - "${DATA_DIR:-./data}/analysis/cleaned:/cleaned:ro"
+      - "${DATA_DIR:-./data}/analysis/dedup:/dedup"
+
   migrate:
     <<: *app
     environment:
