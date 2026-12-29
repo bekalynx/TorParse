@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Run a torparse command inside Docker, e.g. ./tp status
 cd "$(dirname "$0")" || exit 1
-if [[ ${1:-} == embed ]]; then
+if [[ ${1:-} == embed || ${1:-} == classify ]]; then
+  service="$1"
+  folder=embeddings
+  if [[ $service == classify ]]; then folder=classify; fi
   shift
   if [[ ${1:-} == setup ]]; then
     data_dir="$(sed -n 's/^DATA_DIR=//p' .env)" || exit 1
-    (umask 077 && mkdir -p "${data_dir:-./data}/analysis/embeddings") || exit 1
-    exec docker compose build embed
+    (umask 077 && mkdir -p "${data_dir:-./data}/analysis/$folder") || exit 1
+    exec docker compose build "$service"
   fi
-  exec docker compose run --rm --no-deps --quiet-pull embed "$@"
+  exec docker compose run --rm --no-deps --quiet-pull "$service" "$@"
 fi
 if [[ ${1:-} == clean || ${1:-} == dedup || ${1:-} == export || ${1:-} == report ]]; then
   service="$1"

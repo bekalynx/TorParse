@@ -7,9 +7,11 @@ RUN python -m torparse.export --help >/dev/null && python -m torparse.report --h
 ENTRYPOINT ["python", "-m", "torparse.snapshot"]
 
 # Optional M9 build. Only public model artifacts are downloaded at build time.
-FROM analysis AS embeddings
+FROM analysis AS gpu
 RUN pip install --no-cache-dir torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
 RUN pip install --no-cache-dir transformers==4.57.6 sentencepiece numpy
+
+FROM gpu AS embeddings
 COPY src/torparse/embed.py /app/src/torparse/
 RUN python -m torparse.embed download
 # The downloader uses umask 077 as root. Compose runs with the host user's UID.
@@ -19,6 +21,17 @@ ENV HF_HUB_OFFLINE=1 HF_HOME=/tmp/hf TOKENIZERS_PARALLELISM=false OMP_NUM_THREAD
 USER 65534:65534
 RUN python -c "from torparse.embed import Encoder; Encoder('cpu').query('hello')"
 ENTRYPOINT ["python", "-m", "torparse.embed"]
+
+# Optional M10. Keep the large weights layer independent of classifier edits.
+FROM gpu AS classify
+COPY src/torparse/llm_weights.py /app/src/torparse/
+RUN python -m torparse.llm_weights
+ENV HF_HUB_OFFLINE=1 HF_HOME=/tmp/hf TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=2
+USER 65534:65534
+RUN python -c "from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('/qwen', local_files_only=True)"
+COPY src/torparse/classify.py /app/src/torparse/
+RUN python -m torparse.classify --help >/dev/null
+ENTRYPOINT ["python", "-m", "torparse.classify"]
 
 # Collector services: Python, Tor and the PostgreSQL client tools.
 FROM python:3.15-slim-trixie AS app

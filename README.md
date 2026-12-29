@@ -311,3 +311,44 @@ Hybrid search also skips previews containing three or more technical markers
 (JavaScript, CSS, JSON or escaped Unicode) or three distinct Russian forum controls.
 This heuristic can hide useful previews and return fewer than top results. Omit
 --hybrid to inspect unfiltered semantic results. The index stays unchanged.
+
+## M10 · Kazakhstan classification
+
+The optional offline classifier reads the full M8.5 export directly. No embedding
+index, database, network or crawler restart is required at runtime. Setup downloads
+the pinned Qwen/Qwen2.5-7B-Instruct weights (~15.2 GB plus Docker build overhead).
+Reserve space on Docker's disk as well as DATA_DIR. Use an idle GPU server.
+
+```bash
+./tp classify setup
+./tp classify check
+time ./tp classify run 1 --limit 100
+./tp classify report 1 --limit 100 --examples 5
+```
+
+Check runs two synthetic examples on each visible GPU and checks JSON validity.
+Review the results for the Kazakhstan example versus the unrelated gardening example.
+The pilot is reproducible, ordered by a hash of group ID before selection. It is not
+balanced by site or language. Inspect a sample privately before scaling up.
+The full run uses a separate directory and includes the pilot groups again.
+
+```bash
+time ./tp classify run 1
+./tp classify report 1
+```
+
+The input is one page per nonempty group with a relevance=2 member. Prefer that
+member even if another page is canonical. The classifier sees a title and a bounded
+excerpt, up to 2048 text tokens sampled from the opening and a region near a
+Kazakhstan keyword when possible. The truncated field marks sampled bodies.
+These labels describe sampled content and do not establish facts or wrongdoing.
+Results do not measure recall among pages missed by the original keyword rule.
+
+One FP16 replica per visible GPU processes batches of four. Rerun the same command
+to resume, optionally with --batch 2 for less VRAM. SQLite commits completed batches.
+Under DATA_DIR/analysis/classify/1-v1-{100,full}, state.db holds checkpoints,
+labels.parquet holds per-group results and report.json holds counts and provenance.
+Invalid model answers get status invalid and null labels, and are counted separately.
+The report command checks the Parquet checksum. Join on duplicate_group and url_id
+in the same snapshot. Summaries are model-generated and may contain errors or
+private information despite masking. Share aggregate counts only.

@@ -181,6 +181,30 @@ services:
               count: all
               capabilities: [gpu]
 
+  classify:
+    <<: *base
+    profiles: [tools]
+    image: torparse-classify
+    build: {context: ., target: classify}
+    network_mode: none
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cpus: 8
+    mem_limit: 48g
+    environment:
+      MIN_FREE_GB: ${MIN_FREE_GB:-20}
+    volumes:
+      - "${DATA_DIR:-./data}/analysis/datasets:/datasets:ro"
+      - "${DATA_DIR:-./data}/analysis/classify:/classify"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
   migrate:
     <<: *app
     environment:
