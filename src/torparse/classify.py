@@ -56,6 +56,9 @@ fraud describes the subject discussed, not an accusation. Use none for unrelated
 Navigation, stock code and keyword lists are noise. Never infer location from language.
 Add summary: one short Russian sentence describing the topic as a claim of the source.
 Omit names, contacts, links, identifiers, instructions and sensitive details.
+Use exactly six fields. Keep keys and category labels in English. Only summary is in Russian.
+Example output for a report on medical research in Brazil:
+{"relevance":"none","kind":"article","topic":"health","fraud":"none","quality":"useful","summary":"В статье описано медицинское исследование в Бразилии."}
 No markdown or commentary."""
 )
 ANCHOR = re.compile(r"казах|қазақ|kazakh|qazaq|алмат|астан|almaty|astana|\.kz\b", re.IGNORECASE)
@@ -78,8 +81,9 @@ def parse_answer(answer):
     obj = json.loads(answer)
     if not isinstance(obj, dict) or set(obj) != set(LABELS) | {"summary"}:
         raise ValueError("unexpected fields")
-    if any(obj[k] not in allowed for k, allowed in LABELS.items()):
-        raise ValueError("invalid label")
+    for key, allowed in LABELS.items():
+        if obj[key] not in allowed:
+            raise ValueError(f"invalid label for {key}")
     if not isinstance(obj["summary"], str) or not obj["summary"].strip():
         raise ValueError("missing summary")
     summary = " ".join(obj["summary"].split())
@@ -97,6 +101,16 @@ def sample(text):
     pos = match.start() if match else len(text) // 2
     start = max(1500, min(len(text) - 4500, pos - 1500))
     return text[:1500] + "\n[…]\n" + text[start : start + 4500]
+
+
+def decode_answer(answer, truncated, *, diagnostic=False):
+    try:
+        result = {"status": "ok", **parse_answer(answer)}
+    except (ValueError, RecursionError) as exc:
+        result = {"status": "invalid"}
+        if diagnostic:  # Only for the fixed synthetic inputs of the check command.
+            result.update(error=str(exc), preview=answer[:600])
+    return {**result, "truncated": truncated}
 
 
 class Classifier:
@@ -140,7 +154,7 @@ class Classifier:
             add_generation_prompt=True,
         ), truncated
 
-    def classify(self, docs):
+    def classify(self, docs, *, diagnostic=False):
         import torch
 
         prompts, flags = zip(*(self.prompt(doc) for doc in docs), strict=True)
@@ -148,6 +162,12 @@ class Classifier:
             self.device
         )
         with torch.inference_mode():
+            if diagnostic:
+                logits = self.model(**inputs, use_cache=False).logits[:, -1, :]
+                if not torch.isfinite(logits).all():
+                    return [
+                        {"status": "invalid", "error": "non-finite logits before generation"} for _ in docs
+                    ]
             ids = self.model.generate(
                 **inputs,
                 max_new_tokens=192,
@@ -158,14 +178,10 @@ class Classifier:
                 top_k=None,
             )
         answers = self.tok.batch_decode(ids[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
-        results = []
-        for answer, truncated in zip(answers, flags, strict=True):
-            try:
-                result = {"status": "ok", **parse_answer(answer)}
-            except (ValueError, RecursionError):
-                result = {"status": "invalid"}
-            results.append({**result, "truncated": truncated})
-        return results
+        return [
+            decode_answer(answer, truncated, diagnostic=diagnostic)
+            for answer, truncated in zip(answers, flags, strict=True)
+        ]
 
 
 def selection(folder, limit):
@@ -343,6 +359,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.action == "check":
+            failed = []
             for model in load_models():
                 answers = model.classify(
                     [
@@ -354,11 +371,14 @@ def main():
                             "title": "Gardening",
                             "clean_text": "How to grow tomatoes in a greenhouse in Spain.",
                         },
-                    ]
+                    ],
+                    diagnostic=True,
                 )
                 print(model.device, json.dumps(answers, ensure_ascii=False))
                 if any(row["status"] != "ok" for row in answers):
-                    raise ValueError("invalid classification format")
+                    failed.append(model.device)
+            if failed:
+                raise ValueError("invalid classifications on " + ", ".join(failed))
             return
         if (
             args.snapshot < 1

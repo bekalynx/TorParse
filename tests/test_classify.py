@@ -113,3 +113,26 @@ def test_small_cpu_qwen(tmp_path):
     encoder.tok.model_input_names = ["input_ids", "attention_mask"]
     result = encoder.classify([doc, doc | {"clean_text": "hello"}])
     assert all(row["status"] == "invalid" for row in result)
+
+
+def test_check_diagnostics_are_private(monkeypatch, capsys):
+    bad = json.dumps(ANSWER | {"topic": "invalid-topic"})
+    assert classify.decode_answer(bad, False) == {"status": "invalid", "truncated": False}
+    test = classify.decode_answer(bad, False, diagnostic=True)
+    assert test["error"] == "invalid label for topic" and test["preview"] == bad
+
+    class Device:
+        def __init__(self, name):
+            self.device = name
+
+        def classify(self, docs, *, diagnostic):
+            assert diagnostic
+            return [test for _ in docs]
+
+    monkeypatch.setattr(classify, "load_models", lambda: [Device("cuda:0"), Device("cuda:1")])
+    monkeypatch.setattr("sys.argv", ["classify", "check"])
+    monkeypatch.setattr(classify.os, "umask", lambda mode: None)
+    with pytest.raises(SystemExit, match="1"):
+        classify.main()
+    output = capsys.readouterr()
+    assert "cuda:0" in output.out and "cuda:1" in output.out
