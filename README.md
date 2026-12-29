@@ -312,7 +312,7 @@ Hybrid search also skips previews containing three or more technical markers
 This heuristic can hide useful previews and return fewer than top results. Omit
 --hybrid to inspect unfiltered semantic results. The index stays unchanged.
 
-## M10 · Kazakhstan classification
+## M10.1 · Kazakhstan classification
 
 The optional offline classifier reads the full M8.5 export directly. No embedding
 index, database, network or crawler restart is required at runtime. Setup downloads
@@ -323,13 +323,16 @@ Reserve space on Docker's disk as well as DATA_DIR. Use an idle GPU server.
 ./tp classify setup
 ./tp classify check
 time ./tp classify run 1 --limit 100
-./tp classify report 1 --limit 100 --examples 5
+./tp classify report 1 --limit 100 --sites 10 --examples 5
+time ./tp classify run 1 --limit 100 --balanced
+./tp classify report 1 --limit 100 --balanced --sites 10
 ```
 
-Check runs two synthetic examples separately on each loaded FP32 replica and checks JSON validity.
-Review the results for the Kazakhstan example versus the unrelated gardening example.
-The pilot is reproducible, ordered by a hash of group ID before selection. It is not
-balanced by site or language. Inspect a sample privately before scaling up.
+Check requires primary and none respectively on two synthetic examples on each
+FP32 replica, with no review flags. The default pilot preserves the M10 hash order.
+The optional --balanced pilot requires --limit. It rotates through sites and through
+languages within each site in deterministic hash order. Use it to inspect diversity.
+Its proportions do not estimate archive prevalence. Inspect a sample privately before scaling up.
 The full run uses a separate directory and includes the pilot groups again.
 
 ```bash
@@ -349,9 +352,30 @@ The multi-device layer split is reserved for diagnostics. Use batch size one (de
 on 32 GiB V100s. Long prompts use 256-token prefill chunks to reduce peak memory.
 Non-finite or constant scores stop the run before committing the affected batch.
 Repeat the same command to resume. SQLite commits completed batches.
-Under DATA_DIR/analysis/classify/1-v3-{100,full}, state.db holds checkpoints,
+Under DATA_DIR/analysis/classify/1-v4-{100,balanced-100,full}, state.db holds checkpoints,
 labels.parquet holds per-group results and report.json holds counts and provenance.
 Invalid model answers get status invalid and null labels, and are counted separately.
 The report command checks the Parquet checksum. Join on duplicate_group and url_id
 in the same snapshot. Summaries are model-generated and may contain errors or
 private information despite masking. Share aggregate counts only.
+
+
+Version 4 leaves v3 results intact. Reports show source language counts and
+--sites N prints the N largest sites by selected group count. Full per-site counts
+are in report.json. The topic vocabulary now separates cryptocurrency from technology.
+
+For primary (main subject), related (concrete local tie) and mention (incidental),
+the model must quote up to 160 characters containing a recognized geographic marker.
+The quote must occur literally in both the presented field and its original value.
+Only the field and zero-based character range [start, end) are stored for the quote.
+A verified match establishes text presence only. The marker list is incomplete.
+Unsupported positives become uncertain with the original prediction in model_relevance.
+
+Invalid answers, unsupported positives and suspected non-Russian summaries or
+relevance reasons get one corrective retry. The best valid response by review flag
+count wins, with ties going to the retry. A numerical failure still stops the batch.
+Language checks use Russian letter share, script hints and M8 language detection
+for longer sentences. Short or mixed-language text can fool these checks.
+needs_review includes remaining issues, uncertain relevance and truncated inputs.
+Review reasons overlap. Status ok means the response parsed successfully.
+Treat relevance_reason with the same care as summary.

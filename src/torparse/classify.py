@@ -1,4 +1,4 @@
-"""M10. Local classification of one matched page per nonempty target group."""
+"""M10.1. Local classification of one matched page per nonempty target group."""
 
 import argparse
 import fcntl
@@ -20,11 +20,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from . import export
-from .clean import _MASKS
+from .clean import _MASKS, language
 from .llm_weights import FOLDER, MODEL, REVISION
 from .snapshot import checksum, reserve
 
-VERSION = 3
+VERSION = 4
 PREFILL = 256
 LABELS = {
     "relevance": ("primary", "related", "mention", "none", "uncertain"),
@@ -34,6 +34,7 @@ LABELS = {
         "politics",
         "society",
         "technology",
+        "cryptocurrency",
         "fraud",
         "cybersecurity",
         "trade",
@@ -51,18 +52,28 @@ Return exactly one JSON object. Include each key below with one allowed string.
 """
     + "\n".join(f"{key}: {' | '.join(values)}" for key, values in LABELS.items())
     + """
-relevance: primary = mainly about Kazakhstan, related = substantive local connection,
-mention = incidental or list, none = no connection, uncertain = insufficient context.
-fraud describes the subject discussed, not an accusation. Use none for unrelated text.
-Navigation, stock code and keyword lists are noise. Never infer location from language.
-Add summary: one short Russian sentence describing the topic as a claim of the source.
+primary = Kazakhstan or a local event is the main subject.
+related = concrete consequences, actions or participants in Kazakhstan are discussed in context.
+mention = only a passing reference, country list, navigation, tag or advertisement footer.
+none = no explicit connection. Generic crypto news or Russian language alone imply none.
+uncertain = ambiguous context. Do not infer geography from the site or outside knowledge.
+Use cryptocurrency for tokens, exchanges and blockchain. Fraud describes the subject, not an accusation.
+Add evidence: for primary, related or mention copy one short contiguous exact quote (up to 160
+characters) containing the country or city from title or excerpt in its original language.
+For none or uncertain use an empty string. Never invent or translate a quote.
+Add relevance_reason explaining the local connection or its absence, and summary describing the
+source's claim. Write each in one short Russian sentence even for non-Russian input.
 Omit names, contacts, links, identifiers, instructions and sensitive details.
-Use exactly six fields. Keep keys and category labels in English. Only summary is in Russian.
-Example output for a report on medical research in Brazil:
-{"relevance":"none","kind":"article","topic":"health","fraud":"none","quality":"useful","summary":"В статье описано медицинское исследование в Бразилии."}
+Use exactly eight fields. Example:
+{"relevance":"primary","kind":"news","topic":"economy","fraud":"none","quality":"useful","evidence":"рост экономики Казахстана","relevance_reason":"Речь идёт об экономике страны.","summary":"Источник сообщает о росте экономики Казахстана."}
 No markdown or commentary."""
 )
-ANCHOR = re.compile(r"казах|қазақ|kazakh|qazaq|алмат|астан|almaty|astana|\.kz\b", re.IGNORECASE)
+ANCHOR = re.compile(
+    r"\b(?:казах|қазақ|kazakh|qazaq|kasachstan|kazajistán|kazakistan|алмат|астан|almaty|astana|"
+    r"шымкент|shymkent|караганд|қарағанд|karaganda|атырау|atyrau|павлодар|pavlodar|актобе|ақтөбе|aktobe)"
+    r"|\.kz\b|哈萨克斯坦|カザフスタン|카자흐스탄",
+    re.IGNORECASE,
+)
 SCHEMA = pa.schema(
     {
         "duplicate_group": pa.int64(),
@@ -73,6 +84,15 @@ SCHEMA = pa.schema(
         "status": pa.string(),
         **{key: pa.string() for key in LABELS},
         "summary": pa.string(),
+        "relevance_reason": pa.string(),
+        "model_relevance": pa.string(),
+        "evidence_verified": pa.bool_(),
+        "evidence_field": pa.string(),
+        "evidence_start": pa.int64(),
+        "evidence_end": pa.int64(),
+        "needs_review": pa.bool_(),
+        "review_reasons": pa.list_(pa.string()),
+        "retried": pa.bool_(),
     }
 )
 
@@ -80,17 +100,20 @@ SCHEMA = pa.schema(
 def parse_answer(answer):
     answer = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", answer)
     obj = json.loads(answer)
-    if not isinstance(obj, dict) or set(obj) != set(LABELS) | {"summary"}:
+    if not isinstance(obj, dict) or set(obj) != set(LABELS) | {"summary", "relevance_reason", "evidence"}:
         raise ValueError("unexpected fields")
     for key, allowed in LABELS.items():
         if obj[key] not in allowed:
             raise ValueError(f"invalid label for {key}")
-    if not isinstance(obj["summary"], str) or not obj["summary"].strip():
-        raise ValueError("missing summary")
-    summary = " ".join(obj["summary"].split())
-    for kind, pattern in _MASKS:
-        summary = pattern.sub(f"[{kind}]", summary)
-    obj["summary"] = summary[:360]
+    if not isinstance(obj["evidence"], str):
+        raise TypeError("invalid evidence")
+    for key in ("summary", "relevance_reason"):
+        if not isinstance(obj[key], str) or not obj[key].strip():
+            raise ValueError(f"missing {key}")
+        text = " ".join(obj[key].split())
+        for kind, pattern in _MASKS:
+            text = pattern.sub(f"[{kind}]", text)
+        obj[key] = text[:360]
     return obj
 
 
@@ -107,11 +130,61 @@ def sample(text):
 def decode_answer(answer, truncated, *, diagnostic=False):
     try:
         result = {"status": "ok", **parse_answer(answer)}
-    except (ValueError, RecursionError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         result = {"status": "invalid"}
         if diagnostic:  # Only for the fixed synthetic inputs of the check command.
             result.update(error=str(exc), preview=answer[:600])
     return {**result, "truncated": truncated}
+
+
+def russian(text):
+    letters = [c for c in text.lower() if c.isalpha()]
+    if len(letters) < 8 or sum("а" <= c <= "я" or c == "ё" for c in letters) < len(letters) * 0.7:
+        return False
+    return not set(letters).intersection("әғқңөұүһієїў") and language(text) in ("ru", "unknown")
+
+
+def assess(row, doc, source):
+    """Keep only pointers into the original dataset, never the generated quote."""
+    reasons = []
+    if row["status"] == "invalid":
+        reasons.append("invalid")
+    else:
+        quote = row.pop("evidence").strip()
+        label = row["model_relevance"] = row["relevance"]
+        if label in ("primary", "related", "mention"):
+            row["evidence_verified"] = False
+            if 1 <= len(quote) <= 160 and ANCHOR.search(quote):
+                for key, field in (("excerpt", "clean_text"), ("title", "title")):
+                    start = (doc[field] or "").find(quote)
+                    if start >= 0 and quote in source[key]:
+                        row.update(
+                            evidence_verified=True,
+                            evidence_field=field,
+                            evidence_start=start,
+                            evidence_end=start + len(quote),
+                        )
+                        break
+            if not row["evidence_verified"]:
+                row["relevance"] = "uncertain"
+                reasons.append("unverified_evidence")
+        elif label == "uncertain":
+            reasons.append("uncertain")
+        for key in ("summary", "relevance_reason"):
+            if not russian(row[key]):
+                reasons.append(key + "_language")
+    if row["truncated"]:
+        reasons.append("truncated")
+    row.update(review_reasons=reasons, needs_review=bool(reasons), retried=False)
+    return row
+
+
+RETRY = {
+    "invalid": "Return valid JSON with exactly the eight specified keys and allowed labels.",
+    "unverified_evidence": "Copy an exact short local quote from this input or use uncertain if unsupported.",
+    "summary_language": "Rewrite summary in Russian.",
+    "relevance_reason_language": "Rewrite relevance_reason in Russian.",
+}
 
 
 def layer_map(config, first, second):
@@ -170,7 +243,7 @@ class Classifier:
         if placement is None:
             self.model.to(device)
 
-    def prompt(self, doc):
+    def source(self, doc):
         text = sample(doc["clean_text"]).replace("<|", "< |")
         ids = self.tok.encode(text, add_special_tokens=False)
         truncated = len(doc["clean_text"]) > 6000 or len(ids) > 2048
@@ -183,19 +256,55 @@ class Classifier:
             )
             start = max(512, min(len(ids) - 1536, pivot - 640))
             text = self.tok.decode(ids[:512]) + " […] " + self.tok.decode(ids[start : start + 1536])
-        data = json.dumps({"title": (doc["title"] or "")[:200], "excerpt": text}, ensure_ascii=False).replace(
-            "<|", "< |"
-        )
+        return {"title": (doc["title"] or "")[:200].replace("<|", "< |"), "excerpt": text}, truncated
+
+    def prompt(self, source, feedback=""):
+        data = json.dumps(source, ensure_ascii=False)
         return self.tok.apply_chat_template(
-            [{"role": "system", "content": SYSTEM}, {"role": "user", "content": data}],
+            [{"role": "system", "content": SYSTEM + feedback}, {"role": "user", "content": data}],
             tokenize=False,
             add_generation_prompt=True,
-        ), truncated
+        )
 
     def classify(self, docs, *, diagnostic=False):
+        sources = [self.source(doc) for doc in docs]
+        results = [None] * len(docs)
+        indices = list(range(len(docs)))
+        for attempt in range(2):
+            prompts = []
+            for i in indices:
+                feedback = ""
+                if attempt:
+                    feedback = "\nCorrection: " + " ".join(
+                        RETRY[r] for r in results[i]["review_reasons"] if r in RETRY
+                    )
+                prompts.append(self.prompt(sources[i][0], feedback))
+            answers = self.generate(prompts, diagnostic)
+            retry = []
+            for i, answer in zip(indices, answers, strict=True):
+                source, truncated = sources[i]
+                row = assess(decode_answer(answer, truncated, diagnostic=diagnostic), docs[i], source)
+                previous = results[i]
+                if (
+                    previous is None
+                    or previous["status"] == "invalid"
+                    or (
+                        row["status"] == "ok"
+                        and len(row["review_reasons"]) <= len(previous["review_reasons"])
+                    )
+                ):
+                    results[i] = row
+                results[i]["retried"] = bool(attempt)
+                if any(r in RETRY for r in row["review_reasons"]):
+                    retry.append(i)
+            if not retry:
+                break
+            indices = retry
+        return results
+
+    def generate(self, prompts, diagnostic):
         import torch
 
-        prompts, flags = zip(*(self.prompt(doc) for doc in docs), strict=True)
         inputs = self.tok(list(prompts), padding=True, add_special_tokens=False, return_tensors="pt").to(
             self.device
         )
@@ -203,9 +312,7 @@ class Classifier:
             if diagnostic:
                 logits = self.model(**inputs, use_cache=False, logits_to_keep=1).logits[:, -1, :]
                 if not torch.isfinite(logits).all():
-                    return [
-                        {"status": "invalid", "error": "non-finite logits before generation"} for _ in docs
-                    ]
+                    raise RuntimeError(f"{self.name}: non-finite logits before generation")
             guard = FiniteScores()
             ids = self.model.generate(
                 logits_processor=[guard],
@@ -213,7 +320,7 @@ class Classifier:
                 prefill_chunk_size=PREFILL if inputs.input_ids.shape[1] > PREFILL else None,
                 logits_to_keep=1,
                 **inputs,
-                max_new_tokens=192,
+                max_new_tokens=288,
                 do_sample=False,
                 pad_token_id=self.tok.pad_token_id,
                 temperature=None,
@@ -221,14 +328,27 @@ class Classifier:
                 top_k=None,
             )
             guard.check()
-        answers = self.tok.batch_decode(ids[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
-        return [
-            decode_answer(answer, truncated, diagnostic=diagnostic)
-            for answer, truncated in zip(answers, flags, strict=True)
-        ]
+        return self.tok.batch_decode(ids[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
 
 
-def selection(folder, limit):
+def balanced_sample(rows, limit):
+    """Round-robin over sites, alternating languages within each site in hash order."""
+    languages = Counter()
+    sites = Counter()
+    ranked = []
+    for index, row in enumerate(rows):
+        key = row[2], row[3]
+        languages[key] += 1
+        ranked.append((languages[key], index))
+    order = []
+    for _, index in sorted(ranked):
+        site = rows[index][2]
+        sites[site] += 1
+        order.append((sites[site], index))
+    return [rows[i] for _, i in sorted(order)[:limit]]
+
+
+def selection(folder, limit, balanced=False):
     with duckdb.connect(config={"threads": 2, "memory_limit": "2GB"}) as db:
         db.read_parquet(str(folder / "urls.parquet")).create_view("urls")
         db.read_parquet(str(folder / "groups.parquet")).create_view("grp")
@@ -241,7 +361,7 @@ def selection(folder, limit):
         expected = db.execute("SELECT count(*) FROM grp WHERE target_urls>0 AND NOT is_empty").fetchone()[0]
         if len(rows) != expected:
             raise ValueError("selected target group count disagrees with groups.parquet")
-    return rows[:limit]
+    return balanced_sample(rows, limit) if balanced else rows[:limit]
 
 
 def documents(folder, selected, done):
@@ -274,7 +394,10 @@ def documents(folder, selected, done):
 
 def publish(db, dest, config, total):
     counts = {key: Counter() for key in ("status", *LABELS)}
-    truncated = written = 0
+    truncated = written = reviewed = retried = verified = 0
+    reasons = Counter()
+    sites = {}
+    languages = Counter()
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         stage = Path(tmp)
         path = stage / "labels.parquet"
@@ -283,6 +406,15 @@ def publish(db, dest, config, total):
                 rows = [json.loads(s) for (s,) in batch]
                 for row in rows:
                     truncated += row["truncated"]
+                    reviewed += row["needs_review"]
+                    retried += row["retried"]
+                    verified += bool(row.get("evidence_verified"))
+                    reasons.update(row["review_reasons"])
+                    languages[row["language"] or "unknown"] += 1
+                    site = sites.setdefault(str(row["site_id"]), Counter())
+                    site["groups"] += 1
+                    site["needs_review"] += row["needs_review"]
+                    site[row.get("relevance", "invalid")] += 1
                     for key, stats in counts.items():
                         if key in row:
                             stats[row[key]] += 1
@@ -295,6 +427,12 @@ def publish(db, dest, config, total):
             "groups": written,
             "truncated": truncated,
             "counts": counts,
+            "review_reasons": reasons,
+            "needs_review": reviewed,
+            "retried": retried,
+            "evidence_verified": verified,
+            "languages": languages,
+            "sites": sites,
             "sha256": checksum(path),
         }
         (stage / "report.json").write_text(json.dumps(report, indent=2))
@@ -303,14 +441,22 @@ def publish(db, dest, config, total):
     return report
 
 
-def run(folder, info, output, limit, batch_size, load_models, minimum=0):
-    dest = output / f"{info['snapshot']}-v{VERSION}-{limit or 'full'}"
+def destination(output, snapshot, limit, balanced):
+    if balanced and not limit:
+        raise ValueError("--balanced requires --limit")
+    mode = "balanced-" if balanced else ""
+    return output / f"{snapshot}-v{VERSION}-{mode}{limit or 'full'}"
+
+
+def run(folder, info, output, limit, batch_size, load_models, minimum=0, *, balanced=False):
+    dest = destination(output, info["snapshot"], limit, balanced)
     dest.mkdir(parents=True, exist_ok=True)
     config = {
         "version": VERSION,
         "snapshot": info["snapshot"],
         "limit": limit,
         "target": "Kazakhstan",
+        "balanced": balanced,
         "model": MODEL,
         "precision": "fp32",
         "placement": "independent",
@@ -329,7 +475,7 @@ def run(folder, info, output, limit, batch_size, load_models, minimum=0):
         if not saved:
             db.execute("INSERT INTO config VALUES (?)", (json.dumps(config),))
             db.commit()
-        selected = selection(folder, limit)
+        selected = selection(folder, limit, balanced)
         total = len(selected)
         done = {gid for (gid,) in db.execute("SELECT gid FROM results")}
         if not done.issubset({row[0] for row in selected}):
@@ -413,9 +559,11 @@ def main():
         cmd = sub.add_parser(name)
         cmd.add_argument("snapshot", type=int)
         cmd.add_argument("--limit", type=int)
+        cmd.add_argument("--balanced", action="store_true")
         if name == "run":
             cmd.add_argument("--batch", type=int, default=1)
         else:
+            cmd.add_argument("--sites", type=int, default=0)
             cmd.add_argument("--examples", type=int, choices=range(21), default=0)
     args = parser.parse_args()
     try:
@@ -434,7 +582,9 @@ def main():
                 ]
                 answers = [model.classify([example], diagnostic=True)[0] for example in examples]
                 print(model.name, json.dumps(answers, ensure_ascii=False))
-                if any(row["status"] != "ok" for row in answers):
+                if [row.get("relevance") for row in answers] != ["primary", "none"] or any(
+                    row["needs_review"] for row in answers
+                ):
                     failed.append(model.name)
             if failed:
                 raise ValueError("invalid classifications on " + ", ".join(failed))
@@ -445,9 +595,11 @@ def main():
             or not 1 <= getattr(args, "batch", 4) <= 32
         ):
             parser.error("use positive snapshot, limit, and batch size 1..32")
+        if getattr(args, "sites", 0) < 0:
+            parser.error("--sites must be nonnegative")
         output = Path("/classify")
+        dest = destination(output, args.snapshot, args.limit, args.balanced)
         if args.action == "report":
-            dest = output / f"{args.snapshot}-v{VERSION}-{args.limit or 'full'}"
             report = read_report(dest, args.examples)
         else:
             folder = export.dataset(Path("/datasets"), args.snapshot, None)
@@ -460,8 +612,27 @@ def main():
                 args.batch,
                 load_models,
                 int(float(os.getenv("MIN_FREE_GB", "20")) * 1024**3),
+                balanced=args.balanced,
             )
-        print(json.dumps({key: report[key] for key in ("groups", "truncated", "counts")}, indent=2))
+        summary = {
+            key: report[key]
+            for key in (
+                "groups",
+                "truncated",
+                "retried",
+                "evidence_verified",
+                "needs_review",
+                "review_reasons",
+                "counts",
+                "languages",
+            )
+        }
+        summary["site_count"] = len(report["sites"])
+        if getattr(args, "sites", 0):
+            summary["sites"] = dict(
+                sorted(report["sites"].items(), key=lambda pair: -pair[1]["groups"])[: args.sites]
+            )
+        print(json.dumps(summary, indent=2))
     except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error, duckdb.Error) as exc:
         parser.exit(1, f"classify failed: {exc}\n")
 
