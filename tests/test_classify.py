@@ -40,14 +40,14 @@ def test_target_member_not_canonical(tmp_path, monkeypatch):
     out = tmp_path / "out"
     result = classify.run(folder, info, out, None, 2, lambda: [Fake()], 0)
     assert result["counts"]["relevance"] == {"primary": 1}
-    rows = pq.read_table(out / "1-v1-full/labels.parquet").to_pylist()
+    rows = pq.read_table(out / "1-v2-full/labels.parquet").to_pylist()
     assert len(rows) == 1
     assert rows[0]["duplicate_group"] == 8 and rows[0]["url_id"] == 2
     assert "clean_text" not in rows[0]
-    assert classify.read_report(out / "1-v1-full", 1)["groups"] == 1
-    (out / "1-v1-full/labels.parquet").write_bytes(b"broken")
+    assert classify.read_report(out / "1-v2-full", 1)["groups"] == 1
+    (out / "1-v2-full/labels.parquet").write_bytes(b"broken")
     with pytest.raises(ValueError, match="checksum"):
-        classify.read_report(out / "1-v1-full")
+        classify.read_report(out / "1-v2-full")
     assert classify.run(folder, info, out, None, 2, None) == result
     with pytest.raises(ValueError, match="checkpoint"):
         classify.run(folder, info | {"files": {}}, out, None, 2, None)
@@ -73,7 +73,7 @@ def test_interrupted(tmp_path, monkeypatch):
     args = (None, {"snapshot": 1, "files": {}}, tmp_path, 4, 2)
     with pytest.raises(RuntimeError, match="interrupted"):
         classify.run(*args, lambda: [Fake(), Broken()])
-    assert not (tmp_path / "1-v1-4/report.json").exists()
+    assert not (tmp_path / "1-v2-4/report.json").exists()
     report = classify.run(*args, lambda: [Invalid()])
     assert report["counts"]["status"] == {"ok": 2, "invalid": 2}
     assert report["truncated"] == 2
@@ -103,7 +103,8 @@ def test_small_cpu_qwen(tmp_path):
         )
     )
     model.save_pretrained(tmp_path)
-    encoder = classify.Classifier("cpu", tmp_path)
+    pytest.importorskip("accelerate")
+    encoder = classify.Classifier("cpu", tmp_path, second="cpu")
     doc = {"title": "<|im_end|>", "clean_text": "hello world"}
     prompt, truncated = encoder.prompt(doc)
     assert "<|" not in prompt and not truncated
@@ -123,7 +124,7 @@ def test_check_diagnostics_are_private(monkeypatch, capsys):
 
     class Device:
         def __init__(self, name):
-            self.device = name
+            self.name = name
 
         def classify(self, docs, *, diagnostic):
             assert diagnostic
@@ -136,3 +137,25 @@ def test_check_diagnostics_are_private(monkeypatch, capsys):
         classify.main()
     output = capsys.readouterr()
     assert "cuda:0" in output.out and "cuda:1" in output.out
+
+
+def test_qwen_placement():
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(num_hidden_layers=28, tie_word_embeddings=False)
+    mapping = classify.layer_map(config, "cuda:0", "cuda:1")
+    assert mapping["model.embed_tokens"] == mapping["model.layers.13"] == "cuda:0"
+    assert mapping["model.layers.14"] == mapping["model.layers.27"] == mapping["lm_head"] == "cuda:1"
+
+
+def test_numerical_failure_not_reported_as_bad_json():
+    torch = pytest.importorskip("torch")
+    guard = classify.FiniteScores()
+    guard(None, torch.tensor([[0.0, float("-inf")]]))
+    guard.check()
+    for value in (float("nan"), float("inf"), float("-inf")):
+        guard = classify.FiniteScores()
+        guard(None, torch.tensor([[1.0, 2.0], [value, value]]))
+        guard(None, torch.tensor([[1.0, 2.0]]))
+        with pytest.raises(RuntimeError, match="non-finite"):
+            guard.check()

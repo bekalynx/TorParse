@@ -24,7 +24,7 @@ from .clean import _MASKS
 from .llm_weights import FOLDER, MODEL, REVISION
 from .snapshot import checksum, reserve
 
-VERSION = 1
+VERSION = 2
 LABELS = {
     "relevance": ("primary", "related", "mention", "none", "uncertain"),
     "kind": ("news", "forum", "shop", "ad", "article", "directory", "other", "noise"),
@@ -113,24 +113,60 @@ def decode_answer(answer, truncated, *, diagnostic=False):
     return {**result, "truncated": truncated}
 
 
-class Classifier:
-    def __init__(self, device, folder=FOLDER):
+def layer_map(config, first, second):
+    """Keep whole Qwen decoder blocks together. Only one boundary between GPUs."""
+    half = config.num_hidden_layers // 2
+    mapping = {
+        "model.embed_tokens": first,
+        "model.rotary_emb": first,
+        "model.norm": second,
+        "lm_head": first if config.tie_word_embeddings else second,
+    }
+    for i in range(config.num_hidden_layers):
+        mapping[f"model.layers.{i}"] = first if i < half else second
+    return mapping
+
+
+class FiniteScores:
+    """Track invalid scores on-device and synchronize once per batch."""
+
+    def __init__(self):
+        self.bad = None
+
+    def __call__(self, input_ids, scores):
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        # Generation processors can legitimately mask individual tokens with -inf.
+        bad = ~torch.isfinite(scores.amax(dim=-1)).all()
+        self.bad = bad if self.bad is None else self.bad | bad
+        return scores
+
+    def check(self):
+        if self.bad is not None and self.bad.item():
+            raise RuntimeError("non-finite scores during generation; batch was not saved")
+
+
+class Classifier:
+    def __init__(self, device, folder=FOLDER, *, second=None):
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
         self.device = device
+        self.name = f"{device} + {second}" if second else device
         self.tok = AutoTokenizer.from_pretrained(folder, local_files_only=True, padding_side="left")
-        self.model = (
-            AutoModelForCausalLM.from_pretrained(
-                folder,
-                local_files_only=True,
-                use_safetensors=True,
-                dtype=torch.float16 if device.startswith("cuda") else torch.float32,
-                attn_implementation="eager",
-            )
-            .to(device)
-            .eval()
-        )
+        config = AutoConfig.from_pretrained(folder, local_files_only=True)
+        placement = layer_map(config, device, second) if second is not None else None
+        self.model = AutoModelForCausalLM.from_pretrained(
+            folder,
+            config=config,
+            local_files_only=True,
+            use_safetensors=True,
+            dtype=torch.float32,
+            device_map=placement,
+            attn_implementation="eager",
+        ).eval()
+        if placement is None:
+            self.model.to(device)
 
     def prompt(self, doc):
         text = sample(doc["clean_text"]).replace("<|", "< |")
@@ -168,7 +204,9 @@ class Classifier:
                     return [
                         {"status": "invalid", "error": "non-finite logits before generation"} for _ in docs
                     ]
+            guard = FiniteScores()
             ids = self.model.generate(
+                logits_processor=[guard],
                 **inputs,
                 max_new_tokens=192,
                 do_sample=False,
@@ -177,6 +215,7 @@ class Classifier:
                 top_p=None,
                 top_k=None,
             )
+            guard.check()
         answers = self.tok.batch_decode(ids[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
         return [
             decode_answer(answer, truncated, diagnostic=diagnostic)
@@ -268,6 +307,7 @@ def run(folder, info, output, limit, batch_size, load_models, minimum=0):
         "limit": limit,
         "target": "Kazakhstan",
         "model": MODEL,
+        "precision": "fp32",
         "revision": REVISION,
         "files": info["files"],
         "prompt_sha256": hashlib.sha256(SYSTEM.encode()).hexdigest(),
@@ -327,7 +367,15 @@ def load_models():
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable")
-    return [Classifier(f"cuda:{i}") for i in range(torch.cuda.device_count())]
+    if torch.cuda.device_count() < 2:
+        raise RuntimeError("M10 FP32 needs two visible GPUs")
+    print("Loading one FP32 model across cuda:0 and cuda:1", flush=True)
+    model = Classifier("cuda:0", second="cuda:1")
+    for i in range(2):
+        print(
+            f"cuda:{i} {torch.cuda.get_device_name(i)}: {torch.cuda.memory_allocated(i) / 2**30:.2f} GiB allocated"
+        )
+    return [model]
 
 
 def read_report(dest, examples=0):
@@ -353,7 +401,7 @@ def main():
         cmd.add_argument("snapshot", type=int)
         cmd.add_argument("--limit", type=int)
         if name == "run":
-            cmd.add_argument("--batch", type=int, default=4)
+            cmd.add_argument("--batch", type=int, default=2)
         else:
             cmd.add_argument("--examples", type=int, choices=range(21), default=0)
     args = parser.parse_args()
@@ -374,9 +422,9 @@ def main():
                     ],
                     diagnostic=True,
                 )
-                print(model.device, json.dumps(answers, ensure_ascii=False))
+                print(model.name, json.dumps(answers, ensure_ascii=False))
                 if any(row["status"] != "ok" for row in answers):
-                    failed.append(model.device)
+                    failed.append(model.name)
             if failed:
                 raise ValueError("invalid classifications on " + ", ".join(failed))
             return

@@ -26,6 +26,7 @@ ENTRYPOINT ["python", "-m", "torparse.embed"]
 FROM gpu AS classify
 COPY src/torparse/llm_weights.py /app/src/torparse/
 RUN python -m torparse.llm_weights
+RUN pip install --no-cache-dir accelerate==1.10.1
 ENV HF_HUB_OFFLINE=1 HF_HOME=/tmp/hf TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=2
 USER 65534:65534
 RUN python -c "from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('/qwen', local_files_only=True)"

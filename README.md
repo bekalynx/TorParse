@@ -326,7 +326,7 @@ time ./tp classify run 1 --limit 100
 ./tp classify report 1 --limit 100 --examples 5
 ```
 
-Check runs two synthetic examples on each visible GPU and checks JSON validity.
+Check runs two synthetic examples through the split FP32 model and checks JSON validity.
 Review the results for the Kazakhstan example versus the unrelated gardening example.
 The pilot is reproducible, ordered by a hash of group ID before selection. It is not
 balanced by site or language. Inspect a sample privately before scaling up.
@@ -344,9 +344,11 @@ Kazakhstan keyword when possible. The truncated field marks sampled bodies.
 These labels describe sampled content and do not establish facts or wrongdoing.
 Results do not measure recall among pages missed by the original keyword rule.
 
-One FP16 replica per visible GPU processes batches of four. Rerun the same command
-to resume, optionally with --batch 2 for less VRAM. SQLite commits completed batches.
-Under DATA_DIR/analysis/classify/1-v1-{100,full}, state.db holds checkpoints,
+One FP32 model spans cuda:0 and cuda:1 with contiguous halves of its decoder layers.
+Both GPUs must be visible. Default batch size is two. Non-finite scores stop the
+run before committing the affected batch. Rerun the same command
+to resume, optionally with --batch 1 for less VRAM. SQLite commits completed batches.
+Under DATA_DIR/analysis/classify/1-v2-{100,full}, state.db holds checkpoints,
 labels.parquet holds per-group results and report.json holds counts and provenance.
 Invalid model answers get status invalid and null labels, and are counted separately.
 The report command checks the Parquet checksum. Join on duplicate_group and url_id
