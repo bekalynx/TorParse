@@ -287,13 +287,19 @@ Excerpts may still contain sensitive information. Keep results and indexes priva
 
 ### Search previews
 
-Search considers the best passage per group and reads up to max(50, 4 × top)
-candidates, or max(100, 4 × top) with --hybrid. It shows a 300-character window near query terms and suppresses
-identical previews after case, spacing and punctuation normalization. There may
-be fewer than top distinct results. Add `--hybrid` to boost candidates by 0.025
-per distinct matched term (up to three). Long Russian words use a six-character
-prefix heuristic. The displayed score is still the raw vector dot product.
-This reranks semantic candidates only. It does not search every passage by keyword.
+Default search uses the best vector match per group, taking up to max(50, 4 × top)
+candidates. Hybrid mode also scans texts.parquet in batches for word matches, using
+only chunks in the selected index. This costs an additional text scan per query.
+It merges two pools of up to max(100, 4 × top) groups each. The lexical pool ranks
+by distinct matched terms within 300 characters, breaking ties by vector score.
+The best lexical passage can differ from the best vector hit in the same group.
+
+Use `./tp embed search 1 --hybrid --min-terms 2 "Алматы Астана"` to require both
+city names in the same preview. Only terms of at least three characters count.
+Long Russian words use six-letter prefixes and some six-letter words allow
+alternative final vowels. Matching is approximate. Omit --min-terms for multilingual
+retrieval. Hybrid scoring adds 0.025 per term (up to three). The displayed score
+is the original vector dot product. One result per group is shown.
 
 Hybrid mode also collapses similar previews when both contain at least 16 distinct
 word triples and share 70% of the larger set. A representative loses 0.015 per

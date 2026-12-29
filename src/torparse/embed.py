@@ -12,6 +12,7 @@ from itertools import batched, islice
 from pathlib import Path
 
 import numpy as np
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from . import export
@@ -251,9 +252,75 @@ def build(folder, info, dest, limit, models, batch_size, minimum):
         return result
 
 
-def rank(dest, index, query, k):
-    """Exact scan of normalized FP16 vectors. Return the best passage per group."""
-    best = []
+def terms(text):
+    return {word.casefold() for word in re.findall(r"\w+", text) if len(word) >= 3}
+
+
+def patterns(query):
+    """Short Russian place names can change their last vowel in oblique cases."""
+    roots = set()
+    for word in terms(query):
+        if len(word) >= 7 and "а" <= word[0] <= "я":
+            roots.add(word[:6] + r"\w*")
+        elif len(word) == 6 and re.fullmatch("[а-яё]{5}[аыеу]", word):
+            roots.add(word[:-1] + "[аыеу]")
+        else:
+            roots.add(word)
+    return sorted(roots)
+
+
+def matcher(query):
+    parts = patterns(query)
+    if not parts:
+        return None
+    return re.compile(r"\b(?:" + "|".join(f"({p})" for p in parts) + r")\b", re.IGNORECASE)
+
+
+def window(text, regex):
+    """Maximum distinct terms in a 300-character window, in one pass over matches."""
+    if regex is None:
+        return 0, 0
+    latest = {}
+    start = best = 0
+    for match in regex.finditer(text):
+        latest[match.lastindex] = match.start()
+        left = max(0, match.end() - 300)
+        latest = {term: pos for term, pos in latest.items() if pos >= left}
+        if len(latest) > best:
+            best = len(latest)
+            start = max(left, min(min(latest.values()) - 60, len(text) - 300))
+            if best == regex.groups:
+                break
+    return start, best
+
+
+def excerpt(text, query):
+    text = " ".join(text.split())
+    start, count = window(text, matcher(query))
+    return text[start : start + 300], count
+
+
+def lexical_rows(file, query):
+    """Stream matching texts in index order. Arrow skips nonmatching strings before Python."""
+    # RE2 uses ASCII word boundaries, so prefilter literal stems only.
+    stems = [re.match(r"\w+", p)[0] for p in patterns(query)]
+    if not stems:
+        return
+    offset = 0
+    for batch in file.iter_batches(batch_size=512, columns=["clean_text"]):
+        col = batch.column(0)
+        mask = pc.match_substring_regex(col, "|".join(stems), ignore_case=True)
+        for i in pc.indices_nonzero(mask).to_pylist():
+            yield offset + i, col[i].as_py()
+        offset += len(col)
+
+
+def rank(dest, index, query, k, file=None, keywords=None, minimum=0):
+    """Retrieve independent semantic and lexical candidates from the same indexed groups."""
+    best, lexical = [], []
+    regex = matcher(keywords) if keywords else None
+    matches = lexical_rows(file, keywords) if regex else iter(())
+    current = next(matches, None)
     for entry in index["shards"]:
         path = dest / entry["file"]
         if not valid(path, entry):
@@ -263,48 +330,35 @@ def rank(dest, index, query, k):
         for start in range(0, len(data), 8192):
             part = data[start : start + 8192]
             scores[start : start + len(part)] = part["vector"].astype(np.float32) @ query
-        # Each document is contiguous and belongs to exactly one shard.
         ends = np.flatnonzero(data["group"][1:] != data["group"][:-1]) + 1
         begin = 0
         for end in [*ends, len(data)]:
             i = begin + int(scores[begin:end].argmax())
-            begin = end
-            item = data[i]
-            hit = (
-                float(scores[i]),
-                int(item["group"]),
-                int(item["site"]),
-                int(item["row"]),
-                int(item["start"]),
-                int(item["end"]),
-            )
+            uid, site, row = (int(data[i][field]) for field in ("group", "site", "row"))
+            hit = (float(scores[i]), uid, site, row, int(data[i]["start"]), int(data[i]["end"]))
             heapq.heappush(best, hit)
             if len(best) > k:
                 heapq.heappop(best)
-    return sorted(best, reverse=True)
-
-
-def terms(text):
-    # Approximate word families using six-letter Russian prefixes.
-    for word in re.finditer(r"\w+", text):
-        token = word.group().casefold()
-        if len(token) >= 3:
-            yield token, word.start()
-
-
-def excerpt(text, query):
-    """Prefer a window covering multiple query terms, even late in a passage."""
-    text = " ".join(text.split())
-    wanted = {word for word, _ in terms(query)}
-    prefixes = {w[:6] for w in wanted if len(w) >= 7 and "а" <= w[0] <= "я"}
-    hits = [(word, pos) for word, pos in terms(text) if word in wanted or word[:6] in prefixes]
-
-    def coverage(start):
-        return len({w[:6] if w[:6] in prefixes else w for w, pos in hits if start <= pos < start + 300})
-
-    starts = [max(0, min(pos - 60, len(text) - 300)) for _, pos in hits]
-    start = max(starts, key=coverage, default=0)
-    return text[start : start + 300], coverage(start)
+            while current and current[0] < row:
+                current = next(matches, None)
+            if current and current[0] == row:
+                candidate = None
+                for j in range(begin, end):
+                    a, b = int(data[j]["start"]), int(data[j]["end"])
+                    passage = " ".join(current[1][a:b].split())
+                    pos, n = window(passage, regex)
+                    if n >= max(1, minimum) and not noisy_preview(passage[pos : pos + 300]):
+                        match = (n, (float(scores[j]), uid, site, row, a, b))
+                        if candidate is None or match > candidate:
+                            candidate = match
+                if candidate:
+                    heapq.heappush(lexical, candidate)
+                    if len(lexical) > k:
+                        heapq.heappop(lexical)
+            begin = end
+    hits = set(best) if not minimum else set()
+    hits.update(hit for _, hit in lexical)
+    return sorted(hits, reverse=True)
 
 
 def snippets(file, hits, query):
@@ -356,11 +410,24 @@ _MENU = (
     "новые элементы каталога",
     "результаты не найдены",
     "назад сверху снизу",
+    "обратная связь",
+    "последняя активность",
+    "ваш адрес электронной почты",
 )
 
 
 def noisy_preview(text):
     """Detect technical fragments and repeated forum controls in a displayed excerpt."""
+    if (
+        re.search(r"[a-fA-F0-9]{32,}", text)
+        or text.strip().casefold().endswith("release notes")
+        and len(text) < 40
+    ):
+        return True
+    if len(re.findall(r"\.(?:querySelector|removeAttribute|textContent|classList|appendChild)\b", text)) >= 2:
+        return True
+    if "removed from the main search engine database" in text.casefold():
+        return True
     if len(_CODE.findall(text)) >= 3:
         return True
     lower = text.casefold()
@@ -375,13 +442,16 @@ def select_results(rows, top, hybrid=False):
     # Keep the strongest example and discount repeated previews in hybrid mode.
     clusters = []
     seen = set()
+    groups = set()
     for row in sorted(rows, key=score, reverse=True):
         if hybrid and noisy_preview(row["excerpt"]):
             continue
         words = tuple(re.findall(r"\w+", row["excerpt"].casefold()))
-        if not words or words in seen:
+        if not words or words in seen or row.get("group") in groups:
             continue
         seen.add(words)
+        if "group" in row:
+            groups.add(row["group"])
         triples = set(zip(words, words[1:], words[2:], strict=False))
         for i, (previous, leader, repeats) in enumerate(clusters):
             if (
@@ -457,8 +527,9 @@ def main():
             cmd.add_argument("query")
             cmd.add_argument("--top", type=int, default=5)
             cmd.add_argument(
-                "--hybrid", action="store_true", help="boost query word matches in candidate passages"
+                "--min-terms", type=int, default=0, help="require distinct query terms in one hybrid preview"
             )
+            cmd.add_argument("--hybrid", action="store_true", help="combine full-text and vector candidates")
         if name == "build":
             cmd.add_argument("--batch", type=int, default=16)
     args = parser.parse_args()
@@ -502,9 +573,23 @@ def main():
             return
         if not args.query.strip():
             parser.error("empty query")
+        if (
+            args.min_terms < 0
+            or args.min_terms > len(patterns(args.query))
+            or (args.min_terms and not args.hybrid)
+        ):
+            parser.error("--min-terms requires --hybrid and cannot exceed the number of searchable terms")
         query = Encoder(devices()[0]).query(args.query)
         file = pq.ParquetFile(folder / "texts.parquet")
-        hits = rank(dest, index, query, max(100 if args.hybrid else 50, args.top * 4))
+        hits = rank(
+            dest,
+            index,
+            query,
+            max(100 if args.hybrid else 50, args.top * 4),
+            file,
+            args.query if args.hybrid else None,
+            args.min_terms,
+        )
         rows = snippets(file, hits, args.query)
         selected = select_results(rows, args.top, args.hybrid)
         if not selected:

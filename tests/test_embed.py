@@ -138,3 +138,40 @@ def test_hybrid_skips_technical_previews_and_keeps_cross_language_results():
     assert embed.select_results(rows, 5, True) == []
     assert len(embed.select_results(rows, 5)) == 5
     assert not embed.noisy_preview("Новые сообщения о погоде в Алматы. В Астане ожидается снег.")
+
+
+def test_hybrid_recovers_nonwinning_chunk_outside_vector_top_k(tmp_path):
+    import pyarrow as pa
+
+    from torparse.snapshot import checksum
+
+    intro = "Главные новости за день. "
+    texts = ["Новости", intro + "В Алматы и Астане изменили маршруты автобусов.", "Новости Алматы и Астаны"]
+    path = tmp_path / "texts.parquet"
+    pq.write_table(pa.table({"exact_url_id": [11, 22, 33], "clean_text": texts}), path, row_group_size=1)
+    file = pq.ParquetFile(path)
+    data = np.zeros(3, dtype=embed.DTYPE)
+    data["group"] = [11, 22, 22]
+    data["row"] = [0, 1, 1]
+    data["start"] = [0, 0, len(intro)]
+    data["end"] = [7, len(intro), len(texts[1])]
+    data["vector"][:, 0] = [0.9, 0.8, 0.7]
+    shard = tmp_path / "test.bin"
+    data.tofile(shard)
+    index = {"shards": [{"file": shard.name, "chunks": 3, "sha256": checksum(shard)}]}
+    vector = np.zeros(embed.DIM, dtype=np.float32)
+    vector[0] = 1
+    query = "Новости Алматы и Астаны"
+    assert embed.rank(tmp_path, index, vector, 1)[0][1] == 11
+    hits = embed.rank(tmp_path, index, vector, 1, file, query, 2)
+    rows = embed.snippets(file, hits, query)
+    assert len(rows) == 1 and rows[0]["group"] == 22 and rows[0]["term_matches"] == 2
+    assert rows[0]["start"] == len(intro)
+    assert not embed.rank(tmp_path, index, vector, 1, file, query, 3)
+
+
+def test_technical_cases_and_menu():
+    assert embed.noisy_preview("header " + "af03" * 10)
+    assert embed.noisy_preview("img.removeAttribute('hidden'); el.textContent = other")
+    assert embed.noisy_preview("Вы используете устаревший браузер. Последняя активность Обратная связь")
+    assert embed.excerpt("Алматы " + "и " * 160 + "Астана", "Алматы Астаны")[1] == 1
