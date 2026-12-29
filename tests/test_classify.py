@@ -40,14 +40,14 @@ def test_target_member_not_canonical(tmp_path, monkeypatch):
     out = tmp_path / "out"
     result = classify.run(folder, info, out, None, 2, lambda: [Fake()], 0)
     assert result["counts"]["relevance"] == {"primary": 1}
-    rows = pq.read_table(out / "1-v2-full/labels.parquet").to_pylist()
+    rows = pq.read_table(out / "1-v3-full/labels.parquet").to_pylist()
     assert len(rows) == 1
     assert rows[0]["duplicate_group"] == 8 and rows[0]["url_id"] == 2
     assert "clean_text" not in rows[0]
-    assert classify.read_report(out / "1-v2-full", 1)["groups"] == 1
-    (out / "1-v2-full/labels.parquet").write_bytes(b"broken")
+    assert classify.read_report(out / "1-v3-full", 1)["groups"] == 1
+    (out / "1-v3-full/labels.parquet").write_bytes(b"broken")
     with pytest.raises(ValueError, match="checksum"):
-        classify.read_report(out / "1-v2-full")
+        classify.read_report(out / "1-v3-full")
     assert classify.run(folder, info, out, None, 2, None) == result
     with pytest.raises(ValueError, match="checkpoint"):
         classify.run(folder, info | {"files": {}}, out, None, 2, None)
@@ -73,7 +73,7 @@ def test_interrupted(tmp_path, monkeypatch):
     args = (None, {"snapshot": 1, "files": {}}, tmp_path, 4, 2)
     with pytest.raises(RuntimeError, match="interrupted"):
         classify.run(*args, lambda: [Fake(), Broken()])
-    assert not (tmp_path / "1-v2-4/report.json").exists()
+    assert not (tmp_path / "1-v3-4/report.json").exists()
     report = classify.run(*args, lambda: [Invalid()])
     assert report["counts"]["status"] == {"ok": 2, "invalid": 2}
     assert report["truncated"] == 2
@@ -103,8 +103,7 @@ def test_small_cpu_qwen(tmp_path):
         )
     )
     model.save_pretrained(tmp_path)
-    pytest.importorskip("accelerate")
-    encoder = classify.Classifier("cpu", tmp_path, second="cpu")
+    encoder = classify.Classifier("cpu", tmp_path)
     doc = {"title": "<|im_end|>", "clean_text": "hello world"}
     prompt, truncated = encoder.prompt(doc)
     assert "<|" not in prompt and not truncated
@@ -113,6 +112,14 @@ def test_small_cpu_qwen(tmp_path):
     assert encoder.prompt(doc | {"clean_text": long})[1]
     encoder.tok.model_input_names = ["input_ids", "attention_mask"]
     result = encoder.classify([doc, doc | {"clean_text": "hello"}])
+    import torch
+
+    # Compare greedy decoding across multiple prefill boundaries.
+    inputs = encoder.tok("hello world " * 301, return_tensors="pt")
+    options = {"max_new_tokens": 5, "use_cache": True, "logits_to_keep": 1, "do_sample": False}
+    full = encoder.model.generate(**inputs, **options)
+    chunked = encoder.model.generate(**inputs, **options, prefill_chunk_size=classify.PREFILL)
+    assert torch.equal(full, chunked)
     assert all(row["status"] == "invalid" for row in result)
 
 
@@ -159,3 +166,18 @@ def test_numerical_failure_not_reported_as_bad_json():
         guard(None, torch.tensor([[1.0, 2.0]]))
         with pytest.raises(RuntimeError, match="non-finite"):
             guard.check()
+
+
+def test_independent_replicas(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 3)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: ((31 if i != 1 else 20) * 2**30, 32 * 2**30))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda i: "test")
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda i: 0)
+    monkeypatch.setattr(classify, "Classifier", lambda device: device)
+    assert classify.load_models() == ["cuda:0", "cuda:2"]
+    guard = classify.FiniteScores()
+    guard(None, torch.zeros(1, 32))
+    with pytest.raises(RuntimeError, match="constant"):
+        guard.check()

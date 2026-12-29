@@ -24,7 +24,8 @@ from .clean import _MASKS
 from .llm_weights import FOLDER, MODEL, REVISION
 from .snapshot import checksum, reserve
 
-VERSION = 2
+VERSION = 3
+PREFILL = 256
 LABELS = {
     "relevance": ("primary", "related", "mention", "none", "uncertain"),
     "kind": ("news", "forum", "shop", "ad", "article", "directory", "other", "noise"),
@@ -137,13 +138,14 @@ class FiniteScores:
         import torch
 
         # Generation processors can legitimately mask individual tokens with -inf.
-        bad = ~torch.isfinite(scores.amax(dim=-1)).all()
+        maximum = scores.amax(dim=-1)
+        bad = (~torch.isfinite(maximum) | (maximum == scores.amin(dim=-1))).any()
         self.bad = bad if self.bad is None else self.bad | bad
         return scores
 
     def check(self):
         if self.bad is not None and self.bad.item():
-            raise RuntimeError("non-finite scores during generation; batch was not saved")
+            raise RuntimeError("non-finite or constant scores during generation; batch was not saved")
 
 
 class Classifier:
@@ -199,7 +201,7 @@ class Classifier:
         )
         with torch.inference_mode():
             if diagnostic:
-                logits = self.model(**inputs, use_cache=False).logits[:, -1, :]
+                logits = self.model(**inputs, use_cache=False, logits_to_keep=1).logits[:, -1, :]
                 if not torch.isfinite(logits).all():
                     return [
                         {"status": "invalid", "error": "non-finite logits before generation"} for _ in docs
@@ -207,6 +209,9 @@ class Classifier:
             guard = FiniteScores()
             ids = self.model.generate(
                 logits_processor=[guard],
+                use_cache=True,
+                prefill_chunk_size=PREFILL if inputs.input_ids.shape[1] > PREFILL else None,
+                logits_to_keep=1,
                 **inputs,
                 max_new_tokens=192,
                 do_sample=False,
@@ -308,6 +313,8 @@ def run(folder, info, output, limit, batch_size, load_models, minimum=0):
         "target": "Kazakhstan",
         "model": MODEL,
         "precision": "fp32",
+        "placement": "independent",
+        "prefill_chunk_size": PREFILL,
         "revision": REVISION,
         "files": info["files"],
         "prompt_sha256": hashlib.sha256(SYSTEM.encode()).hexdigest(),
@@ -367,15 +374,21 @@ def load_models():
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable")
-    if torch.cuda.device_count() < 2:
-        raise RuntimeError("M10 FP32 needs two visible GPUs")
-    print("Loading one FP32 model across cuda:0 and cuda:1", flush=True)
-    model = Classifier("cuda:0", second="cuda:1")
-    for i in range(2):
+    models = []
+    for i in range(torch.cuda.device_count()):
+        device = f"cuda:{i}"
+        free = torch.cuda.mem_get_info(i)[0] / 2**30
+        if free < 30.5:
+            print(f"Skipping {device}: {free:.2f} GiB free, need 30.5 GiB for FP32", flush=True)
+            continue
+        print(f"Loading independent FP32 model on {device}", flush=True)
+        models.append(Classifier(device))
         print(
-            f"cuda:{i} {torch.cuda.get_device_name(i)}: {torch.cuda.memory_allocated(i) / 2**30:.2f} GiB allocated"
+            f"{device} {torch.cuda.get_device_name(i)}: {torch.cuda.memory_allocated(i) / 2**30:.2f} GiB allocated"
         )
-    return [model]
+    if not models:
+        raise RuntimeError("no GPU with sufficient free memory for an independent FP32 replica")
+    return models
 
 
 def read_report(dest, examples=0):
@@ -401,7 +414,7 @@ def main():
         cmd.add_argument("snapshot", type=int)
         cmd.add_argument("--limit", type=int)
         if name == "run":
-            cmd.add_argument("--batch", type=int, default=2)
+            cmd.add_argument("--batch", type=int, default=1)
         else:
             cmd.add_argument("--examples", type=int, choices=range(21), default=0)
     args = parser.parse_args()
@@ -409,19 +422,17 @@ def main():
         if args.action == "check":
             failed = []
             for model in load_models():
-                answers = model.classify(
-                    [
-                        {
-                            "title": "Экономика Казахстана",
-                            "clean_text": "В Алматы обсудили экономический рост Казахстана.",
-                        },
-                        {
-                            "title": "Gardening",
-                            "clean_text": "How to grow tomatoes in a greenhouse in Spain.",
-                        },
-                    ],
-                    diagnostic=True,
-                )
+                examples = [
+                    {
+                        "title": "Экономика Казахстана",
+                        "clean_text": "В Алматы обсудили экономический рост Казахстана.",
+                    },
+                    {
+                        "title": "Gardening",
+                        "clean_text": "How to grow tomatoes in a greenhouse in Spain.",
+                    },
+                ]
+                answers = [model.classify([example], diagnostic=True)[0] for example in examples]
                 print(model.name, json.dumps(answers, ensure_ascii=False))
                 if any(row["status"] != "ok" for row in answers):
                     failed.append(model.name)
