@@ -340,18 +340,77 @@ def snippets(file, hits, query):
     return results
 
 
+_CODE = re.compile(
+    r"""\\u[0-9a-f]{4}|[“"][\w@.\[\]-]+["”]\s*:|\bfunction\s*\(|\bthis\.[\w$]+|"""
+    r"""\b(?:var|rgba|url)\(--?|\b[\w-]+\s*:\s*[^;{}]{1,40}[;}]|\.createElement\(""",
+    re.IGNORECASE,
+)
+_MENU = (
+    "вход регистрация",
+    "что нового",
+    "устаревший браузер",
+    "попробовать использовать другой",
+    "новые комментарии",
+    "рекомендуемый контент",
+    "новые сообщения",
+    "новые элементы каталога",
+    "результаты не найдены",
+    "назад сверху снизу",
+)
+
+
+def noisy_preview(text):
+    """Detect technical fragments and repeated forum controls in a displayed excerpt."""
+    if len(_CODE.findall(text)) >= 3:
+        return True
+    lower = text.casefold()
+    return sum(label in lower for label in _MENU) >= 3
+
+
 def select_results(rows, top, hybrid=False):
-    if hybrid:
-        rows = sorted(rows, key=lambda row: row["score"] + 0.025 * min(row["term_matches"], 3), reverse=True)
+    def score(row):
+        return row["score"] + (0.025 * min(row["term_matches"], 3) if hybrid else 0)
+
+    # Navigation labels can change inside an otherwise identical advertisement.
+    # Keep the strongest example and discount repeated previews in hybrid mode.
+    clusters = []
     seen = set()
-    selected = []
-    for row in rows:
-        key = " ".join(re.findall(r"\w+", row["excerpt"].casefold()))
-        if key and key not in seen:
-            seen.add(key)
-            selected.append(row)
-            if len(selected) == top:
+    for row in sorted(rows, key=score, reverse=True):
+        if hybrid and noisy_preview(row["excerpt"]):
+            continue
+        words = tuple(re.findall(r"\w+", row["excerpt"].casefold()))
+        if not words or words in seen:
+            continue
+        seen.add(words)
+        triples = set(zip(words, words[1:], words[2:], strict=False))
+        for i, (previous, leader, repeats) in enumerate(clusters):
+            if (
+                hybrid
+                and min(len(triples), len(previous)) >= 16
+                and (len(triples & previous) >= 0.70 * max(len(triples), len(previous)))
+            ):
+                clusters[i] = (previous, leader, repeats + 1)
                 break
+        else:
+            clusters.append((triples, row, 0))
+        if not hybrid and len(clusters) == top:
+            break
+
+    selected = []
+    sites = {}
+
+    def priority(cluster):
+        _, row, repeats = cluster
+        if not hybrid:
+            return score(row)
+        return score(row) - 0.015 * min(repeats, 3) - 0.02 * sites.get(row.get("site"), 0)
+
+    while clusters and len(selected) < top:
+        idx = max(range(len(clusters)), key=lambda i: priority(clusters[i]))
+        _, row, _ = clusters.pop(idx)
+        selected.append(row)
+        if "site" in row:
+            sites[row["site"]] = sites.get(row["site"], 0) + 1
     return selected
 
 
@@ -445,9 +504,12 @@ def main():
             parser.error("empty query")
         query = Encoder(devices()[0]).query(args.query)
         file = pq.ParquetFile(folder / "texts.parquet")
-        hits = rank(dest, index, query, max(50, args.top * 4))
+        hits = rank(dest, index, query, max(100 if args.hybrid else 50, args.top * 4))
         rows = snippets(file, hits, args.query)
-        for row in select_results(rows, args.top, args.hybrid):
+        selected = select_results(rows, args.top, args.hybrid)
+        if not selected:
+            print("No usable previews among the candidates.", flush=True)
+        for row in selected:
             print(json.dumps(row, ensure_ascii=False))
     except (OSError, KeyError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"embed failed: {exc}\n")

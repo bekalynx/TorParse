@@ -99,3 +99,42 @@ def test_search_repetition_and_query_context():
     ]
     assert embed.select_results(rows, 3) == [rows[0], rows[2], rows[3]]
     assert embed.select_results(rows, 2, True) == [rows[2], rows[0]]
+
+
+def test_hybrid_diversifies_near_identical_navigation():
+    banner = (
+        "Добро пожаловать на портал региональных новостей и объявлений. "
+        "Выберите интересующий вас регион и подходящий язык. Перейти в меню. "
+        "Главная страница раздел {}. Обновите браузер для просмотра этой страницы "
+        "или воспользуйтесь другим устройством и повторите попытку позже."
+    )
+    rows = [
+        {"site": 1, "score": 0.833 - i * 0.002, "excerpt": banner.format(label), "term_matches": 1}
+        for i, label in enumerate(["Культура", "Общество", "Наука"])
+    ]
+    article = {"site": 2, "score": 0.819, "excerpt": "Казахстан пересматривает сроки IPO", "term_matches": 1}
+    other = {"site": 2, "score": 0.818, "excerpt": "Новый прогноз роста ВВП Казахстана", "term_matches": 1}
+    assert embed.select_results(rows + [article, other], 5, True) == [article, rows[0], other]
+    assert embed.select_results(rows + [article, other], 3) == rows
+
+
+def test_hybrid_skips_technical_previews_and_keeps_cross_language_results():
+    noise = [
+        "Вход Регистрация Что нового? Поиск Новости Вы используете устаревший браузер.",
+        "Новые комментарии в каталоге ссылок Рекомендуемый контент Новые сообщения",
+        'key:"render",value:function(){var e=this,t=this.props;return o.createElement("a", {x:this.state})}',
+        "h1{color:var(--text-strong);margin-top:40px;padding-left:18px;font-size:24px}",
+        '{"id":21,"date":"2026","modified":"2026","type":"page"}',
+        r"35\u043b\u0441\u0435\u043d\u0434\u0456",
+    ]
+    rows = [{"site": i, "score": 0.86, "excerpt": text, "term_matches": 0} for i, text in enumerate(noise)]
+    useful = {
+        "site": 12,
+        "score": 0.82,
+        "excerpt": "Kazakhstan recorded growth in the transport sector.",
+        "term_matches": 0,
+    }
+    assert embed.select_results(rows + [useful], 5, True) == [useful]
+    assert embed.select_results(rows, 5, True) == []
+    assert len(embed.select_results(rows, 5)) == 5
+    assert not embed.noisy_preview("Новые сообщения о погоде в Алматы. В Астане ожидается снег.")

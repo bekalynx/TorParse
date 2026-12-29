@@ -288,9 +288,20 @@ Excerpts may still contain sensitive information. Keep results and indexes priva
 ### Search previews
 
 Search considers the best passage per group and reads up to max(50, 4 × top)
-candidates. It shows a 300-character window near query terms and suppresses
+candidates, or max(100, 4 × top) with --hybrid. It shows a 300-character window near query terms and suppresses
 identical previews after case, spacing and punctuation normalization. There may
 be fewer than top distinct results. Add `--hybrid` to boost candidates by 0.025
 per distinct matched term (up to three). Long Russian words use a six-character
 prefix heuristic. The displayed score is still the raw vector dot product.
 This reranks semantic candidates only. It does not search every passage by keyword.
+
+Hybrid mode also collapses similar previews when both contain at least 16 distinct
+word triples and share 70% of the larger set. A representative loses 0.015 per
+additional variant (up to three), and each already displayed result from its site
+costs 0.02. These are experimental ranking heuristics, not relevance guarantees.
+They do not change the stored vectors or the displayed similarity score.
+
+Hybrid search also skips previews containing three or more technical markers
+(JavaScript, CSS, JSON or escaped Unicode) or three distinct Russian forum controls.
+This heuristic can hide useful previews and return fewer than top results. Omit
+--hybrid to inspect unfiltered semantic results. The index stays unchanged.
