@@ -194,7 +194,7 @@ services:
     mem_limit: 48g
     environment:
       MIN_FREE_GB: ${MIN_FREE_GB:-20}
-    volumes:
+    volumes: &classification_data
       - "${DATA_DIR:-./data}/analysis/datasets:/datasets:ro"
       - "${DATA_DIR:-./data}/analysis/classify:/classify"
     deploy:
@@ -204,6 +204,19 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+
+  classify-audit:
+    <<: *base
+    profiles: [tools]
+    image: torparse-classify
+    logging: {driver: "none"}
+    network_mode: none
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cpus: 2
+    mem_limit: 4g
+    volumes: *classification_data
 
   migrate:
     <<: *app

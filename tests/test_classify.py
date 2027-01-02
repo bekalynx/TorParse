@@ -7,7 +7,7 @@ pq = pytest.importorskip("pyarrow.parquet")
 pytest.importorskip("duckdb")
 
 from test_export import prepare
-from torparse import classify, classify_context, clean, export
+from torparse import classify, classify_audit, classify_context, clean, export
 
 ANSWER = {
     "relevance": "primary",
@@ -44,14 +44,14 @@ def test_target_member_not_canonical(tmp_path, monkeypatch):
     out = tmp_path / "out"
     result = classify.run(folder, info, out, None, 2, lambda: [Fake()], 0)
     assert result["counts"]["relevance"] == {"primary": 1}
-    rows = pq.read_table(out / "1-v6-full/labels.parquet").to_pylist()
+    rows = pq.read_table(out / "1-v7-full/labels.parquet").to_pylist()
     assert len(rows) == 1
     assert rows[0]["duplicate_group"] == 8 and rows[0]["url_id"] == 2
     assert "clean_text" not in rows[0]
-    assert classify.read_report(out / "1-v6-full", 1)["groups"] == 1
-    (out / "1-v6-full/labels.parquet").write_bytes(b"broken")
+    assert classify.read_report(out / "1-v7-full", 1)["groups"] == 1
+    (out / "1-v7-full/labels.parquet").write_bytes(b"broken")
     with pytest.raises(ValueError, match="checksum"):
-        classify.read_report(out / "1-v6-full")
+        classify.read_report(out / "1-v7-full")
     assert classify.run(folder, info, out, None, 2, None) == result
     with pytest.raises(ValueError, match="checkpoint"):
         classify.run(folder, info | {"files": {}}, out, None, 2, None)
@@ -80,10 +80,15 @@ def test_interrupted(tmp_path, monkeypatch):
         ),
     )
     args = (None, {"snapshot": 1, "files": {}}, tmp_path, 4, 2)
+    from types import SimpleNamespace
+
+    ticks = iter([0, 5, 5, 500, 510, 510])
+    monkeypatch.setattr(classify, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     with pytest.raises(RuntimeError, match="interrupted"):
         classify.run(*args, lambda: [InterruptAfterFirst()])
-    assert not (tmp_path / "1-v6-4/report.json").exists()
+    assert not (tmp_path / "1-v7-4/report.json").exists()
     report = classify.run(*args, lambda: [Invalid()])
+    assert report["processing_seconds"] == 15 and report["groups_per_minute"] == 16
     assert report["counts"]["status"] == {"ok": 2, "invalid": 2}
     assert report["truncated"] == 2
     assert report["sites"]["1"] == {"groups": 4, "primary": 2, "invalid": 2, "needs_review": 2}
@@ -96,11 +101,15 @@ def test_interrupted(tmp_path, monkeypatch):
 def test_small_cpu_qwen(tmp_path):
     pytest.importorskip("torch")
     pytest.importorskip("transformers")
-    from transformers import BertTokenizerFast, Qwen2Config, Qwen2ForCausalLM
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
 
-    vocab = tmp_path / "vocab.txt"
-    vocab.write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhello\nworld\n")
-    tok = BertTokenizerFast(vocab_file=str(vocab))
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    vocab = {c: i for i, c in enumerate(["[PAD]", "[UNK]", "[CLS]", "[SEP]"] + alphabet)}
+    tokenizer = Tokenizer(models.BPE(vocab, []))
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    tok = PreTrainedTokenizerFast(tokenizer_object=tokenizer, pad_token="[PAD]", eos_token="[SEP]")
     tok.chat_template = "{{ messages[1]['content'] }}"
     tok.save_pretrained(tmp_path)
     model = Qwen2ForCausalLM(
@@ -130,7 +139,7 @@ def test_small_cpu_qwen(tmp_path):
     import torch
 
     # Compare greedy decoding across multiple prefill boundaries.
-    inputs = encoder.tok("hello world " * 301, return_tensors="pt")
+    inputs = encoder.tok("hello world " * 52, return_tensors="pt")
     options = {"max_new_tokens": 5, "use_cache": True, "logits_to_keep": 1, "do_sample": False}
     full = encoder.model.generate(**inputs, **options)
     chunked = encoder.model.generate(**inputs, **options, prefill_chunk_size=classify.PREFILL)
@@ -292,7 +301,7 @@ def test_selective_retry(monkeypatch):
     good = json.dumps(ANSWER)
     calls = []
 
-    def generate(prompts, diagnostic):
+    def generate(prompts, diagnostic, candidates):
         calls.append(prompts)
         if len(calls) == 1:
             return [good, "bad", json.dumps(ANSWER | {"summary": "English only"})]
@@ -301,6 +310,8 @@ def test_selective_retry(monkeypatch):
     monkeypatch.setattr(model, "generate", generate)
     rows = model.classify([{"title": ANSWER["summary"], "clean_text": ""}] * 3)
     assert [r["retried"] for r in rows] == [False, True, True]
+    assert [r["retry_reasons"] for r in rows] == [[], ["invalid"], ["summary_language"]]
+    assert [r["retry_improved"] for r in rows] == [False, True, False]
     assert rows[1]["evidence_field"] == "title" and not rows[1]["needs_review"]
     assert rows[2]["review_reasons"] == ["summary_language"]
     assert len(calls) == 2 and len(calls[1]) == 2 and all(calls[1])
@@ -309,7 +320,7 @@ def test_selective_retry(monkeypatch):
 def test_balanced_pilot(tmp_path):
     rows = [(1, 1, 1, "ru"), (2, 2, 1, "ru"), (3, 3, 2, "en"), (4, 4, 1, "kk"), (5, 5, 3, "ru")]
     assert [r[0] for r in classify.balanced_sample(rows, 4)] == [1, 3, 5, 4]
-    assert classify.destination(tmp_path, 1, 4, True).name == "1-v6-balanced-4"
+    assert classify.destination(tmp_path, 1, 4, True).name == "1-v7-balanced-4"
     with pytest.raises(ValueError, match="limit"):
         classify.destination(tmp_path, 1, None, True)
 
@@ -334,11 +345,11 @@ def test_replica_does_not_wait_for_slow_sibling():
     assert "6.00 groups/min, ETA 00:10:00" in classify.progress(40, 100, 30, 100)
 
 
-@pytest.mark.parametrize("baseline", [4, 5])
+@pytest.mark.parametrize("baseline", [4, 5, 6])
 def test_compare_requires_same_inputs(tmp_path, baseline):
     old = tmp_path / f"1-v{baseline}-balanced-1"
-    new = tmp_path / "1-v6-balanced-1"
-    current = {"snapshot": 1, "version": 6, "limit": 1, "balanced": True, "files": {}, "groups": 1}
+    new = tmp_path / "1-v7-balanced-1"
+    current = {"snapshot": 1, "version": 7, "limit": 1, "balanced": True, "files": {}, "groups": 1}
     for folder in (old, new):
         folder.mkdir()
 
@@ -348,7 +359,7 @@ def test_compare_requires_same_inputs(tmp_path, baseline):
             row.update(review_reasons=["truncated"], truncated=True, needs_review=True)
         path = folder / "labels.parquet"
         pq.write_table(classify.pa.Table.from_pylist([row], schema=classify.SCHEMA), path)
-        report = dict(current, version=baseline if folder == old else 6, sha256=classify.checksum(path))
+        report = dict(current, version=baseline if folder == old else 7, sha256=classify.checksum(path))
         (folder / "report.json").write_text(json.dumps(report))
 
     save(old, 2)
@@ -372,7 +383,7 @@ def test_retry_unverified_id_on_same_input(monkeypatch):
 
     monkeypatch.setattr(model, "prompt", prompt)
     answers = iter([json.dumps(ANSWER), json.dumps(ANSWER | {"evidence_id": 2})])
-    monkeypatch.setattr(model, "generate", lambda prompts, diagnostic: [next(answers)])
+    monkeypatch.setattr(model, "generate", lambda prompts, diagnostic, candidates: [next(answers)])
     doc = {"title": "Обзор", "clean_text": "В Алматы обсудили экономический рост Казахстана."}
     (row,) = model.classify([doc])
     assert row["retried"] and row["evidence_verified"] and not row["needs_review"]
@@ -390,7 +401,7 @@ def test_no_marker_run_and_report(tmp_path, monkeypatch):
     model.tok = CharTokenizer()
     monkeypatch.setattr(model, "prompt", lambda source, feedback: classify_context.serialize(source))
 
-    def generate(prompts, diagnostic):
+    def generate(prompts, diagnostic, candidates):
         assert json.loads(prompts[0])["eligible"] == []
         return [
             json.dumps(
@@ -409,12 +420,13 @@ def test_no_marker_run_and_report(tmp_path, monkeypatch):
     assert report["no_eligible_fragments"] == report["truncated"] == 1
     assert report["needs_review"] == report["retried"] == report["evidence_verified"] == 0
     assert report["counts"]["secondary_topic"] == {"none": 1}
-    dest = tmp_path / "1-v6-balanced-1"
+    dest = tmp_path / "1-v7-balanced-1"
     assert classify.read_report(dest)["groups"] == 1
     assert "слово111" not in str(pq.read_table(dest / "labels.parquet").to_pylist())
 
 
-def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("baseline", [5, 6])
+def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, capsys, baseline):
     from pathlib import Path
     from runpy import run_path
 
@@ -427,10 +439,10 @@ def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, ca
     monkeypatch.setattr(model, "prompt", lambda source, feedback: feedback)
     bad = json.dumps(ANSWER | {"secondary_topic": "other", "summary": "private text"})
     answers = iter(["bad", "bad", bad, "malformed private text", bad, bad])
-    monkeypatch.setattr(model, "generate", lambda prompts, diagnostic: [next(answers)])
+    monkeypatch.setattr(model, "generate", lambda prompts, diagnostic, candidates: [next(answers)])
     monkeypatch.setattr(classify, "load_models", lambda: [model])
     classify.run(export.dataset(*args[2:]), info, tmp_path, 1, 1, lambda: [model], balanced=True)
-    folder = tmp_path / "1-v6-balanced-1"
+    folder = tmp_path / "1-v7-balanced-1"
 
     def contents():
         return {f.name: f.read_bytes() for f in folder.iterdir()}
@@ -438,8 +450,8 @@ def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, ca
     original = contents()
     stats = replay(1, 1, True, args[2], tmp_path)
     assert stats == {
-        "source_version": 6,
-        "classifier_version": 6,
+        "source_version": 7,
+        "classifier_version": 7,
         "selected": 1,
         "first": {"invalid label for secondary_topic": 1},
         "retry": {"json": 1},
@@ -447,14 +459,14 @@ def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, ca
     }
     assert "private" not in capsys.readouterr().out + json.dumps(stats)
     assert original == contents()
-    old = tmp_path / "1-v5-balanced-1"
+    old = tmp_path / f"1-v{baseline}-balanced-1"
     old.mkdir()
     (old / "labels.parquet").write_bytes(original["labels.parquet"])
     (old / "report.json").write_text(
-        json.dumps(dict(json.loads(original["report.json"]), version=5, prompt_sha256="v5"))
+        json.dumps(dict(json.loads(original["report.json"]), version=baseline, prompt_sha256="old"))
     )
-    previous = replay(1, 1, True, args[2], tmp_path, from_v5=True)
-    assert previous["source_version"] == 5 and previous["final"] == {"partial": 1}
+    previous = replay(1, 1, True, args[2], tmp_path, **{f"from_v{baseline}": True})
+    assert previous["source_version"] == baseline and previous["final"] == {"partial": 1}
     monkeypatch.setattr(classify, "SYSTEM", "different")
     with pytest.raises(ValueError, match="mismatch"):
         replay(1, 1, True, args[2], tmp_path)
@@ -480,7 +492,7 @@ def test_correct_specific_field_without_echoing_invalid_input(field, monkeypatch
     monkeypatch.setattr(model, "prompt", lambda source, feedback: feedback)
     answers = iter([json.dumps(ANSWER | {field: "private and invalid"}), json.dumps(ANSWER)])
 
-    def generate(batch, diagnostic):
+    def generate(batch, diagnostic, candidates):
         prompts.extend(batch)
         return [next(answers)]
 
@@ -505,4 +517,137 @@ def test_partial_publish(tmp_path, monkeypatch):
     assert report["counts"]["status"] == {"partial": 1}
     assert report["counts"]["secondary_topic"] == {} and report["counts"]["topic"] == {"economy": 1}
     assert report["review_reasons"] == {"invalid_secondary_topic": 1}
-    assert pq.read_table(tmp_path / "1-v6-1/labels.parquet")["secondary_topic"].null_count == 1
+    assert pq.read_table(tmp_path / "1-v7-1/labels.parquet")["secondary_topic"].null_count == 1
+
+
+def test_compact_answer():
+    values = [
+        "primary",
+        1,
+        "news",
+        "economy",
+        "none",
+        "none",
+        "useful",
+        ANSWER["summary"],
+        ANSWER["relevance_reason"],
+    ]
+    assert classify.parse_answer(json.dumps(values)) == ANSWER
+    for invalid in (values[1:], values + ["extra"], values[:1] + [True] + values[2:]):
+        assert classify.decode_answer(json.dumps(invalid), False)["status"] == "invalid"
+
+
+def test_constrained_batch_with_different_evidence_choices():
+    torch = pytest.importorskip("torch")
+
+    class Ascii:
+        def encode(self, text, **_):
+            return list(text.encode())
+
+        def decode(self, tokens, **_):
+            return bytes(tokens).decode()
+
+    choices = classify.Choices(Ascii(), classify.LABELS)
+    processor = classify.PrefixFilter(choices, [(1, 3), ()])
+    long = '["related",3,"directory","cryptocurrency","law","payment","technical","'
+    short = '["none",0,"ad","trade","none","job","spam","'
+    ids = torch.zeros(2, 1, dtype=torch.long)
+    for i in range(len(long) + 2):
+        scores = torch.arange(128, dtype=torch.float32).repeat(2, 1)
+        logits = processor(ids, scores)
+        if i == 2:
+            assert torch.isfinite(logits[0, ord("r")])
+            assert set(torch.isfinite(logits[1]).nonzero().flatten().tolist()) == {ord("n"), ord("u")}
+        if i == len('["related",'):
+            assert set(torch.isfinite(logits[0]).nonzero().flatten().tolist()) == {ord("1"), ord("3")}
+        if i == len('["none",'):
+            assert torch.isfinite(logits[1]).sum() == 1
+        for j, text in enumerate((long, short)):
+            if i < len(text):
+                token = ord(text[i])
+                assert logits[j, token] == token
+                ids[j, 0] = token
+            else:
+                assert torch.isfinite(logits[j]).all()
+    assert processor.finished
+
+
+def test_missing_candidates_cannot_be_repaired_by_retry(monkeypatch):
+    model = object.__new__(classify.Classifier)
+    model.tok = CharTokenizer()
+    monkeypatch.setattr(model, "prompt", lambda source, feedback: "")
+    calls = []
+
+    def generate(prompts, diagnostic, candidates):
+        calls.append(candidates)
+        return [json.dumps(ANSWER)]
+
+    monkeypatch.setattr(model, "generate", generate)
+    (row,) = model.classify([{"title": "Gardening", "clean_text": "Spring planting."}])
+    assert calls == [[()]]
+    assert row["relevance"] == "uncertain" and not row["retried"]
+    assert row["review_reasons"] == ["unverified_evidence"]
+
+
+def test_audit_evidence_and_redaction():
+    base = {
+        "eligible_fragments": 1,
+        "review_reasons": ["unverified_evidence"],
+        "evidence_id": 0,
+        "model_relevance": "related",
+    }
+    stats = classify_audit.evidence_stats(
+        [
+            base,
+            base | {"eligible_fragments": 0},
+            base | {"evidence_id": 3},
+            base | {"eligible_fragments": 0, "review_reasons": ["invalid"], "model_relevance": None},
+        ]
+    )
+    assert stats["unverified_evidence"] == {
+        "no_candidate": 1,
+        "zero_with_candidates": 1,
+        "rejected_nonzero_id": 1,
+    }
+    assert stats["no_candidates_by_prediction"] == {"invalid": 1, "related": 1}
+    text = classify_audit.review_text(
+        {
+            "title": "\x1b[31m\u202eКазахстан",
+            "clean_text": "private.onion example@test.org @handle +77777777777",
+        }
+    )
+    assert "Казахстан" in text
+    assert all(s not in text for s in ("\x1b", "\u202e", "private", "@", "777"))
+
+
+def test_blind_review_shared_between_versions(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(clean, "language", lambda text: "ru")
+    args = prepare(tmp_path)
+    info = export.run(*args)
+    report = classify.run(export.dataset(*args[2:]), info, tmp_path, 1, 1, lambda: [Fake()], balanced=True)
+    dest = tmp_path / "1-v7-balanced-1"
+    old = tmp_path / "1-v6-balanced-1"
+    old.mkdir()
+    labels = pq.read_table(dest / "labels.parquet").drop(["retry_improved", "retry_reasons"])
+    pq.write_table(labels, old / "labels.parquet")
+    previous = report | {"version": 6, "sha256": classify.checksum(old / "labels.parquet")}
+    (old / "report.json").write_text(json.dumps(previous))
+    assert classify_audit.audit(old, previous, 0)["manual"]["reviewed"] == 0
+    assert not list(tmp_path.glob("review-*"))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: False)
+    with pytest.raises(ValueError, match="terminal"):
+        classify_audit.audit(old, previous, 1, args[2])
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    answers = iter(["q", "?", "m"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert classify_audit.audit(old, previous, 1, args[2])["manual"]["reviewed"] == 0
+    scores = classify_audit.audit(old, previous, 1, args[2])["manual"]
+    assert scores["manual_to_model"] == {"mention -> primary": 1}
+    assert scores["agreement_pct"] == 0
+    assert "primary" not in capsys.readouterr().out
+    assert classify_audit.audit(dest, report, 1, args[2])["manual"] == scores
+    assert classify_audit.audit(dest, report, 0)["manual"] == scores
+    with pytest.raises(ValueError, match="dataset mismatch"):
+        classify_audit.audit(dest, report | {"files": {}}, 1, args[2])
+    assert classify.read_report(old) == previous

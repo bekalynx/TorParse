@@ -312,24 +312,25 @@ Hybrid search also skips previews containing three or more technical markers
 This heuristic can hide useful previews and return fewer than top results. Omit
 --hybrid to inspect unfiltered semantic results. The index stays unchanged.
 
-## M10.2 · Kazakhstan classification
+## M10.2.1 · Kazakhstan classification
 
 The optional offline classifier reads the full M8.5 Parquet export. The crawler,
 database and M9 index can stay offline. Setup downloads pinned Qwen/Qwen2.5-7B-Instruct
 weights (~15.2 GB plus build overhead) on a fresh build. Use an idle GPU server.
-The M10.2 code is copied after the large weights layer.
+The classifier code is copied after the large weights layer.
 
 ### Pilot and comparison
 
-To compare v6 with an existing v5 balanced pilot on snapshot 1, run these commands.
-The diagnostic is optional and only processes pages that failed in v5.
+For an existing v6 balanced pilot on snapshot 2, compare v7 on the same pages.
+The first audit reads the saved v6 results without running Qwen.
 
 ```bash
 ./tp classify setup
 ./tp classify check
-time ./tp classify diagnose-invalid 1 --limit 100 --balanced --from-v5
-time ./tp classify run 1 --limit 100 --balanced
-./tp classify report 1 --limit 100 --balanced --compare-v5 --sites 10
+./tp classify audit 2 --limit 1000 --balanced --version 6
+time ./tp classify run 2 --limit 1000 --balanced
+./tp classify report 2 --limit 1000 --balanced --compare-v6
+./tp classify audit 2 --limit 1000 --balanced
 ```
 
 The check requires primary and none respectively on two synthetic examples on
@@ -338,7 +339,7 @@ order. With --balanced and --limit, selection rotates across sites and across
 languages within each site in deterministic hash order. Use it to inspect diversity.
 Its proportions do not estimate archive prevalence.
 
-Choose --compare-v5 or --compare-v4 for the corresponding baseline. Comparison checks
+Choose --compare-v6, --compare-v5 or --compare-v4 for the corresponding baseline. Comparison checks
 Parquet digests and requires the same inputs, sampling settings and (duplicate_group, url_id)
 pairs. It reports label and status transitions, retries,
 invalid answers, unsupported evidence and review counts excluding truncation alone
@@ -347,7 +348,9 @@ accuracy. Inspect changed labels against the source locally before scaling up.
 
 diagnose-invalid uses the installed classifier on previously invalid pilot pages after
 checking the dataset and labels. By default it requires the current version and prompt.
---from-v5 explicitly uses the v5 failure list with the new prompt. Only aggregate first
+Use --from-v6 or --from-v5 to replay an earlier failure list with the new prompt.
+For example, run `./tp classify diagnose-invalid 2 --limit 1000 --balanced --from-v6`.
+Only aggregate first
 and retry reasons and final parse status are printed. Checkpoints and reports remain
 untouched. The original answers are never stored. A replay can give different results.
 To measure regressions on previously successful pages, rerun the whole pilot as well.
@@ -358,6 +361,33 @@ For a new snapshot without a baseline, omit the diagnostic and comparison.
 time ./tp classify run 2 --limit 100 --balanced
 ./tp classify report 2 --limit 100 --balanced --sites 10 --examples 5
 ```
+
+### Offline evidence audit and blind review
+
+The audit command checks the label checksum and runs without network access or GPU
+reservation. It separates unsupported evidence into missing candidates, ID zero
+despite available candidates, and rejected nonzero IDs. It also counts predictions
+on pages without candidates, including invalid results. These are aggregate counts.
+
+For a manual check, use a private interactive terminal without recording or redirection.
+The review shows short masked excerpts of untrusted archive text. Masking can miss
+sensitive details. Keep the excerpts private. The model's answer stays hidden during review.
+
+```bash
+./tp classify audit 2 --limit 1000 --balanced --version 6 --review 50
+./tp classify audit 2 --limit 1000 --balanced
+```
+
+Use p for a main subject, r for a concrete local connection, m for an incidental
+mention, n for no connection, u for insufficient context, or q to stop. Each answer
+is saved immediately. Repeating --review 50 resumes the same deterministic sample.
+The selection is independent of predictions. Increasing the count extends the sample.
+The review verifies the full M8 export and page selection. A separate review-*.sqlite3
+file in the classification directory stores only group and page IDs and human labels,
+scoped to that snapshot and export. Both versions reuse those labels. The manual
+section counts all reviewed pages in the run, including invalid predictions.
+Inspect manual_to_model, especially mention → related. Agreement measures the reviewed
+subset only. A short excerpt may omit context.
 
 ### Input, evidence and output
 
@@ -385,10 +415,18 @@ finance, law, employment, education and transport. The fraud vocabulary distingu
 data_trade from phishing. Model labels describe sampled content and cannot establish
 facts, wrongdoing or recall on pages missed by the original selection.
 
-The decoder accepts JSON fences, a single trailing object comma and decimal string
+Version 7 generates a compact nine-value JSON array. During greedy decoding the
+classifier restricts categories to the configured labels and evidence IDs to the
+eligible choices for each page. With no candidate, only none and uncertain are
+available. Valid IDs alone cannot establish a meaningful connection to Kazakhstan.
+The two Russian text fields are generated freely. Parquet retains named columns.
+
+The decoder also accepts named JSON objects, JSON fences, a trailing object comma and decimal string
 IDs. Label strings are trimmed and lowercased. Duplicate keys, multiple objects and
 unknown required labels are rejected. Format errors, evidence issues and suspect Russian
-output get one corrective retry with field-specific instructions where available.
+output get at most one corrective retry. Missing candidates alone never trigger one.
+retry_reasons counts initial issues on retried rows and can overlap. retry_improved
+counts strict improvements according to the validation rules, independent of accuracy.
 An invalid secondary label alone leaves a partial row with a null secondary_topic
 and a review flag. Its other labels count toward totals. The secondary topic is excluded
 from counts. The classifier prefers usable answers, then fewer required-field issues,
@@ -404,13 +442,15 @@ Each GPU with at least 30.5 GiB free gets a complete independent FP32 replica.
 Replicas take the next batch as they finish. Use batch size one (default) on
 32 GiB V100s. Long prompts use 256-token prefill chunks. Non-finite or constant
 scores stop the run before committing the affected batch. Repeat the same command
-to resume. Throughput and ETA use groups processed since the current run started
-after model loading. Full runs omit both --limit and --balanced and include the
+to resume. Live throughput and ETA use groups processed since the current run started
+after model loading. The final processing_seconds and groups_per_minute include all
+committed batches across restarts, excluding model loads and idle time between runs.
+Full runs omit both --limit and --balanced and include the
 pilot groups again in a separate directory.
 
-Under DATA_DIR/analysis/classify/1-v6-{100,balanced-100,full}, state.db holds
+Under DATA_DIR/analysis/classify/2-v7-{100,balanced-1000,full}, state.db holds
 SQLite checkpoints, labels.parquet holds per-group results and report.json holds
-counts, per-site breakdowns and provenance. Existing v4 and v5 directories stay intact.
+counts, per-site breakdowns and provenance. Existing v4 through v6 directories stay intact.
 The report command checks the labels checksum. --sites N prints the largest sites.
 Keep --examples output private. The summary and relevance_reason may contain errors
 or private information despite masking. Share aggregate counts only.

@@ -45,15 +45,15 @@ def failure(answer, row):
 
 
 class Probe:
-    """Reuse v5's actual generation and retry path, one document per call."""
+    """Reuse the classifier's actual generation and retry path, one document per call."""
 
     def __init__(self, model):
         self.model = model
         self.source = model.source
         self.prompt = model.prompt
 
-    def generate(self, prompts, diagnostic):
-        answers = self.model.generate(prompts, diagnostic)
+    def generate(self, prompts, diagnostic, *args):
+        answers = self.model.generate(prompts, diagnostic, *args)
         self.attempts.append(failure(answers[0], c.decode_answer(answers[0], False)))
         return answers
 
@@ -63,8 +63,17 @@ class Probe:
         return [(row["status"], self.attempts)]
 
 
-def replay(snapshot, limit, balanced, datasets=Path("/datasets"), output=Path("/classify"), *, from_v5=False):
-    version = 5 if from_v5 else c.VERSION
+def replay(
+    snapshot,
+    limit,
+    balanced,
+    datasets=Path("/datasets"),
+    output=Path("/classify"),
+    *,
+    from_v5=False,
+    from_v6=False,
+):
+    version = 5 if from_v5 else 6 if from_v6 else c.VERSION
     dest = c.destination(output, snapshot, limit, balanced, version)
     report = c.read_report(dest)
     folder = c.export.dataset(datasets, snapshot, None)
@@ -112,8 +121,15 @@ if __name__ == "__main__":
     parser.add_argument("snapshot", type=int)
     parser.add_argument("--limit", required=True, type=int)
     parser.add_argument("--balanced", action="store_true")
-    parser.add_argument("--from-v5", action="store_true", help="test the current classifier on v5 failures")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--from-v5", action="store_true", help="test the current classifier on v5 failures")
+    source.add_argument("--from-v6", action="store_true", help="test the current classifier on v6 failures")
     args = parser.parse_args()
     if min(args.snapshot, args.limit) < 1:
         parser.error("snapshot and limit must be positive")
-    print(json.dumps(replay(args.snapshot, args.limit, args.balanced, from_v5=args.from_v5), indent=2))
+    print(
+        json.dumps(
+            replay(args.snapshot, args.limit, args.balanced, from_v5=args.from_v5, from_v6=args.from_v6),
+            indent=2,
+        )
+    )

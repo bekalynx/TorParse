@@ -30,8 +30,9 @@ RUN pip install --no-cache-dir accelerate==1.10.1
 ENV HF_HUB_OFFLINE=1 HF_HOME=/tmp/hf TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=2
 USER 65534:65534
 RUN python -c "from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('/qwen', local_files_only=True)"
-COPY src/torparse/classify.py src/torparse/classify_context.py /app/src/torparse/
-RUN python -m torparse.classify --help >/dev/null
+COPY src/torparse/classify.py src/torparse/classify_context.py src/torparse/classify_decode.py src/torparse/classify_audit.py /app/src/torparse/
+RUN python -m torparse.classify --help >/dev/null && \
+    python -c "from transformers import AutoTokenizer; from torparse.classify import Choices, LABELS; c = Choices(AutoTokenizer.from_pretrained('/qwen', local_files_only=True), LABELS); c.start(()); c.start((1,2,3,4,5))"
 ENTRYPOINT ["python", "-m", "torparse.classify"]
 
 # Collector services: Python, Tor and the PostgreSQL client tools.

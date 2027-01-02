@@ -6,6 +6,9 @@ if [[ ${1:-} == embed || ${1:-} == classify ]]; then
   folder=embeddings
   if [[ $service == classify ]]; then folder=classify; fi
   shift
+  if [[ $service == classify && ${1:-} == audit ]]; then
+    exec docker compose run --rm --no-deps --pull never classify-audit "$@"
+  fi
   if [[ $service == classify && ${1:-} == diagnose ]]; then
     exec docker compose run --rm --no-deps -T --entrypoint python classify -u - < scripts/diagnose_qwen.py
   fi
