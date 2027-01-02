@@ -321,14 +321,15 @@ The M10.2 code is copied after the large weights layer.
 
 ### Pilot and comparison
 
-Run a balanced pilot on the same snapshot and limit used for M10.1. To compare
-with an existing v4 balanced pilot on snapshot 1, run these commands.
+To compare v6 with an existing v5 balanced pilot on snapshot 1, run these commands.
+The diagnostic is optional and only processes pages that failed in v5.
 
 ```bash
 ./tp classify setup
 ./tp classify check
+time ./tp classify diagnose-invalid 1 --limit 100 --balanced --from-v5
 time ./tp classify run 1 --limit 100 --balanced
-./tp classify report 1 --limit 100 --balanced --compare-v4 --sites 10
+./tp classify report 1 --limit 100 --balanced --compare-v5 --sites 10
 ```
 
 The check requires primary and none respectively on two synthetic examples on
@@ -337,20 +338,21 @@ order. With --balanced and --limit, selection rotates across sites and across
 languages within each site in deterministic hash order. Use it to inspect diversity.
 Its proportions do not estimate archive prevalence.
 
---compare-v4 checks the Parquet digests and requires the same input files, sampling
-settings and (duplicate_group, url_id) pairs. It reports label transitions, retries,
+Choose --compare-v5 or --compare-v4 for the corresponding baseline. Comparison checks
+Parquet digests and requires the same inputs, sampling settings and (duplicate_group, url_id)
+pairs. It reports label and status transitions, retries,
 invalid answers, unsupported evidence and review counts excluding truncation alone
 for both versions. The evidence rules changed. Fewer flags do not establish better
 accuracy. Inspect changed labels against the source locally before scaling up.
 
-To investigate v5 format failures, run
-`./tp classify diagnose-invalid 1 --limit 100 --balanced` with the existing v5 image.
-This uses GPU inference on just the previously invalid pilot pages after checking
-the dataset, labels and prompt. It prints aggregate first-attempt and retry reasons
-and final parse status. It leaves checkpoints and reports untouched. The original
-answers are never stored, so this is a replay and results may differ.
+diagnose-invalid uses the installed classifier on previously invalid pilot pages after
+checking the dataset and labels. By default it requires the current version and prompt.
+--from-v5 explicitly uses the v5 failure list with the new prompt. Only aggregate first
+and retry reasons and final parse status are printed. Checkpoints and reports remain
+untouched. The original answers are never stored. A replay can give different results.
+To measure regressions on previously successful pages, rerun the whole pilot as well.
 
-On a new snapshot without a v4 baseline, omit --compare-v4.
+For a new snapshot without a baseline, omit the diagnostic and comparison.
 
 ```bash
 time ./tp classify run 2 --limit 100 --balanced
@@ -384,13 +386,17 @@ data_trade from phishing. Model labels describe sampled content and cannot estab
 facts, wrongdoing or recall on pages missed by the original selection.
 
 The decoder accepts JSON fences, a single trailing object comma and decimal string
-IDs. Duplicate keys, multiple objects and unknown labels are rejected. Format errors,
-evidence issues and suspect Russian output get one corrective retry. The response
-with fewer review flags wins among valid responses, with ties going to the retry.
+IDs. Label strings are trimmed and lowercased. Duplicate keys, multiple objects and
+unknown required labels are rejected. Format errors, evidence issues and suspect Russian
+output get one corrective retry with field-specific instructions where available.
+An invalid secondary label alone leaves a partial row with a null secondary_topic
+and a review flag. Its other labels count toward totals. The secondary topic is excluded
+from counts. The classifier prefers usable answers, then fewer required-field issues,
+then a valid secondary label. Ties go to the retry.
 The language checks are heuristic. needs_review counts remaining issues and uncertain
 relevance. truncated is independent, recording any omitted title or body content.
 Review reasons overlap. Invalid answers have null labels and an aggregate error class
-(json or schema). A parsed response can still be incorrect.
+(json, schema or a specific field). A parsed response can still be incorrect.
 
 ### Execution and files
 
@@ -402,9 +408,9 @@ to resume. Throughput and ETA use groups processed since the current run started
 after model loading. Full runs omit both --limit and --balanced and include the
 pilot groups again in a separate directory.
 
-Under DATA_DIR/analysis/classify/1-v5-{100,balanced-100,full}, state.db holds
+Under DATA_DIR/analysis/classify/1-v6-{100,balanced-100,full}, state.db holds
 SQLite checkpoints, labels.parquet holds per-group results and report.json holds
-counts, per-site breakdowns and provenance. Existing v4 directories stay intact.
+counts, per-site breakdowns and provenance. Existing v4 and v5 directories stay intact.
 The report command checks the labels checksum. --sites N prints the largest sites.
 Keep --examples output private. The summary and relevance_reason may contain errors
 or private information despite masking. Share aggregate counts only.

@@ -44,14 +44,14 @@ def test_target_member_not_canonical(tmp_path, monkeypatch):
     out = tmp_path / "out"
     result = classify.run(folder, info, out, None, 2, lambda: [Fake()], 0)
     assert result["counts"]["relevance"] == {"primary": 1}
-    rows = pq.read_table(out / "1-v5-full/labels.parquet").to_pylist()
+    rows = pq.read_table(out / "1-v6-full/labels.parquet").to_pylist()
     assert len(rows) == 1
     assert rows[0]["duplicate_group"] == 8 and rows[0]["url_id"] == 2
     assert "clean_text" not in rows[0]
-    assert classify.read_report(out / "1-v5-full", 1)["groups"] == 1
-    (out / "1-v5-full/labels.parquet").write_bytes(b"broken")
+    assert classify.read_report(out / "1-v6-full", 1)["groups"] == 1
+    (out / "1-v6-full/labels.parquet").write_bytes(b"broken")
     with pytest.raises(ValueError, match="checksum"):
-        classify.read_report(out / "1-v5-full")
+        classify.read_report(out / "1-v6-full")
     assert classify.run(folder, info, out, None, 2, None) == result
     with pytest.raises(ValueError, match="checkpoint"):
         classify.run(folder, info | {"files": {}}, out, None, 2, None)
@@ -82,7 +82,7 @@ def test_interrupted(tmp_path, monkeypatch):
     args = (None, {"snapshot": 1, "files": {}}, tmp_path, 4, 2)
     with pytest.raises(RuntimeError, match="interrupted"):
         classify.run(*args, lambda: [InterruptAfterFirst()])
-    assert not (tmp_path / "1-v5-4/report.json").exists()
+    assert not (tmp_path / "1-v6-4/report.json").exists()
     report = classify.run(*args, lambda: [Invalid()])
     assert report["counts"]["status"] == {"ok": 2, "invalid": 2}
     assert report["truncated"] == 2
@@ -143,7 +143,7 @@ def test_check_diagnostics_are_private(monkeypatch, capsys):
     assert classify.decode_answer(bad, False) == {
         "status": "invalid",
         "truncated": False,
-        "invalid_reason": "schema",
+        "invalid_reason": "topic",
     }
     test = classify.decode_answer(bad, False, diagnostic=True)
     assert test["error"] == "invalid label for topic" and test["preview"] == bad[:600]
@@ -309,7 +309,7 @@ def test_selective_retry(monkeypatch):
 def test_balanced_pilot(tmp_path):
     rows = [(1, 1, 1, "ru"), (2, 2, 1, "ru"), (3, 3, 2, "en"), (4, 4, 1, "kk"), (5, 5, 3, "ru")]
     assert [r[0] for r in classify.balanced_sample(rows, 4)] == [1, 3, 5, 4]
-    assert classify.destination(tmp_path, 1, 4, True).name == "1-v5-balanced-4"
+    assert classify.destination(tmp_path, 1, 4, True).name == "1-v6-balanced-4"
     with pytest.raises(ValueError, match="limit"):
         classify.destination(tmp_path, 1, None, True)
 
@@ -334,10 +334,11 @@ def test_replica_does_not_wait_for_slow_sibling():
     assert "6.00 groups/min, ETA 00:10:00" in classify.progress(40, 100, 30, 100)
 
 
-def test_compare_v4_requires_same_inputs(tmp_path):
-    old = tmp_path / "1-v4-balanced-1"
-    new = tmp_path / "1-v5-balanced-1"
-    current = {"snapshot": 1, "version": 5, "limit": 1, "balanced": True, "files": {}, "groups": 1}
+@pytest.mark.parametrize("baseline", [4, 5])
+def test_compare_requires_same_inputs(tmp_path, baseline):
+    old = tmp_path / f"1-v{baseline}-balanced-1"
+    new = tmp_path / "1-v6-balanced-1"
+    current = {"snapshot": 1, "version": 6, "limit": 1, "balanced": True, "files": {}, "groups": 1}
     for folder in (old, new):
         folder.mkdir()
 
@@ -347,17 +348,17 @@ def test_compare_v4_requires_same_inputs(tmp_path):
             row.update(review_reasons=["truncated"], truncated=True, needs_review=True)
         path = folder / "labels.parquet"
         pq.write_table(classify.pa.Table.from_pylist([row], schema=classify.SCHEMA), path)
-        report = dict(current, version=4 if folder == old else 5, sha256=classify.checksum(path))
+        report = dict(current, version=baseline if folder == old else 6, sha256=classify.checksum(path))
         (folder / "report.json").write_text(json.dumps(report))
 
     save(old, 2)
     save(new, 2)
-    comparison = classify.compare_v4(tmp_path, classify.read_report(new))
-    assert comparison["v4"]["review_without_truncation"] == 0
+    comparison = classify.compare(tmp_path, classify.read_report(new), baseline)
+    assert comparison[f"v{baseline}"]["review_without_truncation"] == 0
     assert comparison["transitions"] == {"primary -> primary": 1}
     save(old, 9)
     with pytest.raises(ValueError, match="page selections"):
-        classify.compare_v4(tmp_path, classify.read_report(new))
+        classify.compare(tmp_path, classify.read_report(new), baseline)
 
 
 def test_retry_unverified_id_on_same_input(monkeypatch):
@@ -408,7 +409,7 @@ def test_no_marker_run_and_report(tmp_path, monkeypatch):
     assert report["no_eligible_fragments"] == report["truncated"] == 1
     assert report["needs_review"] == report["retried"] == report["evidence_verified"] == 0
     assert report["counts"]["secondary_topic"] == {"none": 1}
-    dest = tmp_path / "1-v5-balanced-1"
+    dest = tmp_path / "1-v6-balanced-1"
     assert classify.read_report(dest)["groups"] == 1
     assert "слово111" not in str(pq.read_table(dest / "labels.parquet").to_pylist())
 
@@ -425,11 +426,11 @@ def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, ca
     model.tok = CharTokenizer()
     monkeypatch.setattr(model, "prompt", lambda source, feedback: feedback)
     bad = json.dumps(ANSWER | {"secondary_topic": "other", "summary": "private text"})
-    answers = iter([bad, bad, bad, "malformed private text"])
+    answers = iter(["bad", "bad", bad, "malformed private text", bad, bad])
     monkeypatch.setattr(model, "generate", lambda prompts, diagnostic: [next(answers)])
     monkeypatch.setattr(classify, "load_models", lambda: [model])
     classify.run(export.dataset(*args[2:]), info, tmp_path, 1, 1, lambda: [model], balanced=True)
-    folder = tmp_path / "1-v5-balanced-1"
+    folder = tmp_path / "1-v6-balanced-1"
 
     def contents():
         return {f.name: f.read_bytes() for f in folder.iterdir()}
@@ -437,13 +438,71 @@ def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, ca
     original = contents()
     stats = replay(1, 1, True, args[2], tmp_path)
     assert stats == {
+        "source_version": 6,
+        "classifier_version": 6,
         "selected": 1,
-        "first": {"secondary_topic_other_or_unknown": 1},
+        "first": {"invalid label for secondary_topic": 1},
         "retry": {"json": 1},
-        "final": {"invalid": 1},
+        "final": {"partial": 1},
     }
     assert "private" not in capsys.readouterr().out + json.dumps(stats)
     assert original == contents()
+    old = tmp_path / "1-v5-balanced-1"
+    old.mkdir()
+    (old / "labels.parquet").write_bytes(original["labels.parquet"])
+    (old / "report.json").write_text(
+        json.dumps(dict(json.loads(original["report.json"]), version=5, prompt_sha256="v5"))
+    )
+    previous = replay(1, 1, True, args[2], tmp_path, from_v5=True)
+    assert previous["source_version"] == 5 and previous["final"] == {"partial": 1}
     monkeypatch.setattr(classify, "SYSTEM", "different")
     with pytest.raises(ValueError, match="mismatch"):
         replay(1, 1, True, args[2], tmp_path)
+
+
+@pytest.mark.parametrize("value", ["out_of_vocab", ["finance", "law"], "other", None, 2])
+def test_partial_topic_is_never_a_valid_none(value):
+    row = assessed(secondary_topic=value)
+    assert row["status"] == "partial" and row["secondary_topic"] is None
+    assert row["review_reasons"] == ["invalid_secondary_topic"] and row["needs_review"]
+    assert row["topic"] == "economy" and row["evidence_verified"]
+    assert "out_of_vocab" not in json.dumps(row)
+    assert classify.response_rank(row) < classify.response_rank(assessed(topic="bad"))
+    assert classify.response_rank(assessed()) < classify.response_rank(row)
+    assert classify.response_rank(row) < classify.response_rank(assessed(evidence_id=0))
+
+
+@pytest.mark.parametrize("field", ["topic", "fraud", "secondary_topic", "evidence_id"])
+def test_correct_specific_field_without_echoing_invalid_input(field, monkeypatch):
+    model = object.__new__(classify.Classifier)
+    model.tok = CharTokenizer()
+    prompts = []
+    monkeypatch.setattr(model, "prompt", lambda source, feedback: feedback)
+    answers = iter([json.dumps(ANSWER | {field: "private and invalid"}), json.dumps(ANSWER)])
+
+    def generate(batch, diagnostic):
+        prompts.extend(batch)
+        return [next(answers)]
+
+    monkeypatch.setattr(model, "generate", generate)
+    (row,) = model.classify([{"title": "", "clean_text": ANSWER["summary"]}])
+    assert row["retried"] and row["status"] == "ok" and not row["needs_review"]
+    assert field in prompts[1] and "private" not in prompts[1]
+    if field in classify.LABELS:
+        assert all(value in prompts[1] for value in classify.LABELS[field])
+
+
+def test_partial_publish(tmp_path, monkeypatch):
+    monkeypatch.setattr(clean, "language", lambda text: "ru")
+    args = prepare(tmp_path)
+    info = export.run(*args)
+
+    class Partial:
+        def classify(self, docs):
+            return [assessed(secondary_topic="bad") for _ in docs]
+
+    report = classify.run(export.dataset(*args[2:]), info, tmp_path, 1, 1, lambda: [Partial()])
+    assert report["counts"]["status"] == {"partial": 1}
+    assert report["counts"]["secondary_topic"] == {} and report["counts"]["topic"] == {"economy": 1}
+    assert report["review_reasons"] == {"invalid_secondary_topic": 1}
+    assert pq.read_table(tmp_path / "1-v6-1/labels.parquet")["secondary_topic"].null_count == 1

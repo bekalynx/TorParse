@@ -1,4 +1,4 @@
-"""Read-only replay of invalid M10.2 pilot rows using the installed v5 image."""
+"""Read-only replay of invalid M10.2 pilot rows using the installed classifier."""
 
 import argparse
 import hashlib
@@ -17,6 +17,8 @@ def failure(answer, row):
     """Use a fixed vocabulary only. Never print generated keys, values or exception messages."""
     if row["status"] == "ok":
         return "parsed"
+    if row["status"] == "partial":
+        return "invalid label for secondary_topic"
     if row["invalid_reason"] == "json":
         return "json"
     try:
@@ -61,22 +63,22 @@ class Probe:
         return [(row["status"], self.attempts)]
 
 
-def replay(snapshot, limit, balanced, datasets=Path("/datasets"), output=Path("/classify")):
-    if c.VERSION != 5:
-        raise ValueError("requires the M10.2 (v5) classify image")
-    dest = c.destination(output, snapshot, limit, balanced)
+def replay(snapshot, limit, balanced, datasets=Path("/datasets"), output=Path("/classify"), *, from_v5=False):
+    version = 5 if from_v5 else c.VERSION
+    dest = c.destination(output, snapshot, limit, balanced, version)
     report = c.read_report(dest)
     folder = c.export.dataset(datasets, snapshot, None)
     info = c.export.verify(folder, snapshot, None)
     expected = {
         "snapshot": snapshot,
-        "version": 5,
+        "version": version,
         "limit": limit,
         "balanced": balanced,
         "revision": c.REVISION,
         "files": info["files"],
-        "prompt_sha256": hashlib.sha256(c.SYSTEM.encode()).hexdigest(),
     }
+    if version == c.VERSION:
+        expected["prompt_sha256"] = hashlib.sha256(c.SYSTEM.encode()).hexdigest()
     if any(report.get(key) != value for key, value in expected.items()):
         raise ValueError("pilot, prompt or dataset mismatch")
     rows = pq.read_table(dest / "labels.parquet", columns=["duplicate_group", "url_id", "status"])
@@ -84,7 +86,14 @@ def replay(snapshot, limit, balanced, datasets=Path("/datasets"), output=Path("/
     selected = [r for r in c.selection(folder, limit, balanced) if r[:2] in invalid]
     if len(selected) != len(invalid):
         raise ValueError("pilot pages changed")
-    stats = {"selected": len(selected), "first": Counter(), "retry": Counter(), "final": Counter()}
+    stats = {
+        "source_version": version,
+        "classifier_version": c.VERSION,
+        "selected": len(selected),
+        "first": Counter(),
+        "retry": Counter(),
+        "final": Counter(),
+    }
     if selected:
         print(f"Replaying {len(selected)} previously invalid groups", flush=True)
         models = [Probe(m) for m in c.load_models()]
@@ -103,7 +112,8 @@ if __name__ == "__main__":
     parser.add_argument("snapshot", type=int)
     parser.add_argument("--limit", required=True, type=int)
     parser.add_argument("--balanced", action="store_true")
+    parser.add_argument("--from-v5", action="store_true", help="test the current classifier on v5 failures")
     args = parser.parse_args()
     if min(args.snapshot, args.limit) < 1:
         parser.error("snapshot and limit must be positive")
-    print(json.dumps(replay(args.snapshot, args.limit, args.balanced), indent=2))
+    print(json.dumps(replay(args.snapshot, args.limit, args.balanced, from_v5=args.from_v5), indent=2))
