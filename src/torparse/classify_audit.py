@@ -14,6 +14,16 @@ import pyarrow.parquet as pq
 from .classify_context import positions, windows
 from .clean import _MASKS
 
+# Some contact fields do not use @ or a URL. Remove them before masking
+# numbers so that an alphanumeric ID does not leave a recognizable suffix.
+_CONTACT = re.compile(
+    r"\b(?:threema|telegram|signal|jabber|xmpp|wickr|session|телеграм|тг)\s*(?:id\s*)?"
+    r"[:=]\s*[@+\w.-]{3,}",
+    re.IGNORECASE,
+)
+_FINGERPRINT = re.compile(r"\b(?:[a-f0-9]{4}[ -]){7,}[a-f0-9]{4}\b", re.IGNORECASE)
+
+
 ANSWERS = {"p": "primary", "r": "related", "m": "mention", "n": "none", "u": "uncertain"}
 
 
@@ -38,6 +48,8 @@ def review_text(doc):
     lines = []
     for f in windows(doc, positions(doc["clean_text"]), 420):
         text = " ".join("".join(c if c.isprintable() else " " for c in f.text).split())
+        text = _CONTACT.sub("[handle]", text)
+        text = _FINGERPRINT.sub("[id]", text)
         for kind, pattern in _MASKS:
             text = pattern.sub(f"[{kind}]", text)
         text = re.sub(r"(?i)\S*\.onion\b\S*", "[link]", text)

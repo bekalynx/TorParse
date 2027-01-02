@@ -1,4 +1,4 @@
-"""M10.2.2. Local classification of one matched page per nonempty target group."""
+"""M10.2.3. Local classification of one matched page per nonempty target group."""
 
 import argparse
 import fcntl
@@ -26,7 +26,7 @@ from .clean import _MASKS, language
 from .llm_weights import FOLDER, MODEL, REVISION
 from .snapshot import checksum, reserve
 
-VERSION = 8
+VERSION = 9
 PREFILL = 256
 LABELS = {
     "relevance": ("primary", "related", "mention", "none", "uncertain"),
@@ -77,7 +77,12 @@ related — в более широкой теме есть конкретное 
 mention — только список стран, меню, теги, ключевые слова, вариант оплаты или случайная ссылка.
 none — связи нет. Язык интерфейса, национальность или название пакета локализации сами по себе не указывают страну.
 uncertain — данных недостаточно, например видны только скрытые ссылки.
-Оценивай всю страницу. Проверь текст за пределами меню. Не считай повторение названия доказательством.
+Сначала проверь заголовок. country_title — номер возможного тематического раздела страны.
+Gazagystan означает Казахстан. Архив одной страны может быть primary даже с общим меню ниже.
+Отличай страну, которой посвящена страница, от перечня стран. Сам по себе заголовок не гарантирует связь.
+Для related найди конкретную местную подробность помимо названия. Повторяемые цены по странам,
+список городов и варианты доставки без местного сюжета — mention. Обновление перевода — none.
+Проверь и отдельные записи за пределами меню. Оценивай тему страницы независимо от достоверности текста.
 Для primary, related и mention выбери один целый evidence_id из eligible. Номера из mention_only допускают
 лишь mention. Для none и uncertain укажи 0. При пустом eligible доступны только none и uncertain.
 secondary_topic = none, если нет отдельной второй темы. Мошенничество — тема текста, не обвинение.
@@ -85,6 +90,9 @@ data_trade — торговля персональными данными. phish
 После массива дай две строки на русском языке, до 12 слов каждая. Перескажи суть и объясни связь.
 Не цитируй источник. Не включай имена, контакты, ссылки, инструкции и идентификаторы.
 Примеры:
+["primary",1,"directory","society","none","none","useful"]
+Кратко: Собраны материалы по одной стране.
+Связь: Заголовок выделяет архив Казахстана.
 ["none",0,"article","technology","none","none","useful"]
 Кратко: Инструкция по настройке календаря.
 Связь: Выбор казахского языка не указывает на страну.
@@ -113,6 +121,7 @@ SCHEMA = pa.schema(
         "evidence_id": pa.int32(),
         "eligible_fragments": pa.int32(),
         "mention_only_fragments": pa.int32(),
+        "country_title": pa.bool_(),
         "prose_retried": pa.bool_(),
         "invalid_reason": pa.string(),
         "evidence_verified": pa.bool_(),
@@ -224,6 +233,7 @@ def assess(row, doc, source):
     reasons = []
     row["eligible_fragments"] = sum(f.eligible for f in source)
     row["mention_only_fragments"] = sum(f.mention_only for f in source)
+    row["country_title"] = any(f.country_title for f in source)
     if row["status"] == "invalid":
         reasons.append("invalid")
     else:
@@ -254,6 +264,8 @@ def assess(row, doc, source):
             reasons.append("unexpected_evidence")
         elif label == "uncertain":
             reasons.append("uncertain")
+        if row["country_title"] and label in ("none", "mention", "uncertain"):
+            reasons.append("title_conflict")
         for key in ("summary", "relevance_reason"):
             if not russian(row[key]):
                 reasons.append(key + "_language")
@@ -262,6 +274,10 @@ def assess(row, doc, source):
 
 
 RETRY = {
+    "title_conflict": (
+        "Проверь заголовок и тело ещё раз. Страница посвящена одной стране или это только пункт списка? "
+        "Сохрани исходную оценку, если она подтверждается текстом."
+    ),
     "invalid": "Return seven JSON fields followed by two Russian lines Кратко: and Связь:.",
     "invalid_secondary_topic": "secondary_topic must be one listed string. Use none if unsure.",
     "unverified_evidence": "Select a supporting ID from eligible. Without support use uncertain and 0.",
@@ -525,6 +541,7 @@ def publish(db, dest, config, total):
     retry_reasons = Counter()
     retry_improved = 0
     no_candidates = prose_retried = mention_only = 0
+    title_labels = Counter()
     sites = {}
     languages = Counter()
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
@@ -544,6 +561,8 @@ def publish(db, dest, config, total):
                     no_candidates += row["eligible_fragments"] == 0
                     mention_only += 0 < row["eligible_fragments"] == row["mention_only_fragments"]
                     prose_retried += row.get("prose_retried", False)
+                    if row["country_title"]:
+                        title_labels[row.get("relevance", "invalid")] += 1
                     if row["status"] == "invalid":
                         invalid_reasons[row["invalid_reason"]] += 1
                     languages[row["language"] or "unknown"] += 1
@@ -570,6 +589,7 @@ def publish(db, dest, config, total):
             "invalid_reasons": invalid_reasons,
             "no_eligible_fragments": no_candidates,
             "only_weak_fragments": mention_only,
+            "country_title_labels": title_labels,
             "prose_retried": prose_retried,
             "needs_review": reviewed,
             "retried": retried,
@@ -775,7 +795,7 @@ def main():
         if name == "run":
             cmd.add_argument("--batch", type=int, default=1)
         elif name == "audit":
-            cmd.add_argument("--version", type=int, choices=(6, 7, VERSION), default=VERSION)
+            cmd.add_argument("--version", type=int, choices=(6, 7, 8, VERSION), default=VERSION)
             cmd.add_argument(
                 "--review",
                 type=int,
@@ -785,7 +805,7 @@ def main():
             )
         else:
             comparison = cmd.add_mutually_exclusive_group()
-            for version in (4, 5, 6, 7):
+            for version in (4, 5, 6, 7, 8):
                 comparison.add_argument(
                     f"--compare-v{version}",
                     action="store_const",
@@ -876,6 +896,7 @@ def main():
                 "invalid_reasons",
                 "no_eligible_fragments",
                 "only_weak_fragments",
+                "country_title_labels",
                 "prose_retried",
                 "counts",
                 "languages",

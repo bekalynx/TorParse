@@ -1,4 +1,4 @@
-"""Fetch a blind, masked holdout and separate v7/v8 answers from the offline audit image."""
+"""Fetch a blind, masked holdout and separate v8/v9 answers from the offline audit image."""
 
 import argparse
 import json
@@ -8,6 +8,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+OFFSET = 100
+COUNT = 50
 
 
 def sample(data_root, labels_root, snapshot, limit, offset, count):
@@ -21,7 +24,10 @@ def sample(data_root, labels_root, snapshot, limit, offset, count):
     if len(keys) != limit or len(selected) != limit:
         raise ValueError("unexpected balanced sample size")
     predictions = {}
-    for version in (7, 8):
+    if classify.VERSION != 9:
+        raise ValueError("expected the v9 classifier image")
+    reports = {}
+    for version in (8, 9):
         folder = classify.destination(labels_root, snapshot, limit, True, version)
         report = classify.read_report(folder)
         expected = {
@@ -41,6 +47,29 @@ def sample(data_root, labels_root, snapshot, limit, offset, count):
         if len(rows) != limit or labels.keys() != keys:
             raise ValueError("pilot selection mismatch")
         predictions[f"v{version}"] = labels
+        reports[f"v{version}"] = {
+            key: report[key]
+            for key in (
+                "groups",
+                "processing_seconds",
+                "groups_per_minute",
+                "retried",
+                "prose_retried",
+                "retry_reasons",
+                "retry_improved",
+                "evidence_verified",
+                "needs_review",
+                "review_reasons",
+                "invalid_reasons",
+                "only_weak_fragments",
+                "no_eligible_fragments",
+                "truncated",
+                "counts",
+            )
+        }
+        if version == 9:
+            reports["v9"]["country_title_labels"] = report["country_title_labels"]
+            reports["comparison"] = classify.compare(labels_root, report, 8)
 
     subset = review_sample(selected, count, offset)
     excerpts, answers = [], []
@@ -55,7 +84,7 @@ def sample(data_root, labels_root, snapshot, limit, offset, count):
         answers.append({"n": i, **{v: p[key] for v, p in predictions.items()}})
     if len(excerpts) != count:
         raise ValueError("incomplete sample")
-    return {"blind": excerpts, "predictions": answers}
+    return {"blind": excerpts, "predictions": answers, "summary": reports}
 
 
 def fetch(host, port):
@@ -72,22 +101,28 @@ def fetch(host, port):
         [*command, host, remote], check=True, input=Path(__file__).read_bytes(), stdout=subprocess.PIPE
     )
     payload = json.loads(result.stdout)
-    if set(payload) != {"blind", "predictions"} or any(len(rows) != 50 for rows in payload.values()):
+    summary = payload.pop("summary")
+    if set(payload) != {"blind", "predictions"} or any(len(rows) != COUNT for rows in payload.values()):
         raise ValueError("invalid sample")
     os.umask(0o077)
     root = Path(__file__).resolve().parents[1] / "data" / "analysis" / "reviews"
     root.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix="2-v8-holdout-", dir=root))
+    out = Path(tempfile.mkdtemp(prefix="2-v9-holdout-", dir=root))
     for name, rows in payload.items():
         with (out / (name + ".jsonl")).open("x", encoding="utf8") as stream:
             for row in rows:
                 print(json.dumps(row, ensure_ascii=False), file=stream)
-    print("Saved 50 private holdout excerpts and separate predictions in", out)
+    (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf8")
+    print("Saved private holdout, separate predictions and pilot summary in", out)
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--inside"]:
-        print(json.dumps(sample(Path("/datasets"), Path("/classify"), 2, 1000, 50, 50), ensure_ascii=False))
+        print(
+            json.dumps(
+                sample(Path("/datasets"), Path("/classify"), 2, 1000, OFFSET, COUNT), ensure_ascii=False
+            )
+        )
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("host", help="SSH host or user@host")

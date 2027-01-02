@@ -312,7 +312,7 @@ Hybrid search also skips previews containing three or more technical markers
 This heuristic can hide useful previews and return fewer than top results. Omit
 --hybrid to inspect unfiltered semantic results. The index stays unchanged.
 
-## M10.2.2 · Kazakhstan classification
+## M10.2.3 · Kazakhstan classification
 
 The optional offline classifier reads the full M8.5 Parquet export. The crawler,
 database and M9 index can stay offline. Setup downloads pinned Qwen/Qwen2.5-7B-Instruct
@@ -321,15 +321,15 @@ The classifier code is copied after the large weights layer.
 
 ### Pilot and comparison
 
-For an existing v7 balanced pilot on snapshot 2, compare v8 on the same pages.
-The first audit reads the saved v7 results without running Qwen.
+For an existing v8 balanced pilot on snapshot 2, compare v9 on the same pages.
+The first audit reads the saved v8 results without running Qwen.
 
 ```bash
 ./tp classify setup
 ./tp classify check
-./tp classify audit 2 --limit 1000 --balanced --version 7
+./tp classify audit 2 --limit 1000 --balanced --version 8
 time ./tp classify run 2 --limit 1000 --balanced
-./tp classify report 2 --limit 1000 --balanced --compare-v7
+./tp classify report 2 --limit 1000 --balanced --compare-v8
 ./tp classify audit 2 --limit 1000 --balanced
 ```
 
@@ -339,7 +339,7 @@ order. With --balanced and --limit, selection rotates across sites and across
 languages within each site in deterministic hash order. Use it to inspect diversity.
 Its proportions do not estimate archive prevalence.
 
-Choose --compare-v7, --compare-v6, --compare-v5 or --compare-v4 for the corresponding baseline. Comparison checks
+Choose --compare-v8, --compare-v7, --compare-v6, --compare-v5 or --compare-v4 for the corresponding baseline. Comparison checks
 Parquet digests and requires the same inputs, sampling settings and (duplicate_group, url_id)
 pairs. It reports label and status transitions, retries,
 invalid answers, unsupported evidence and review counts excluding truncation alone
@@ -348,8 +348,8 @@ accuracy. Inspect changed labels against the source locally before scaling up.
 
 diagnose-invalid uses the installed classifier on previously invalid pilot pages after
 checking the dataset and labels. By default it requires the current version and prompt.
-Use --from-v7, --from-v6 or --from-v5 to replay an earlier failure list with the new prompt.
-For example, run `./tp classify diagnose-invalid 2 --limit 1000 --balanced --from-v7`.
+Use --from-v8, --from-v7, --from-v6 or --from-v5 to replay an earlier failure list with the new prompt.
+For example, run `./tp classify diagnose-invalid 2 --limit 1000 --balanced --from-v8`.
 Only aggregate first and retry reasons and final parse status are printed. Checkpoints and reports remain
 untouched. The original answers are never stored. A replay can give different results.
 To measure regressions on previously successful pages, rerun the whole pilot as well.
@@ -373,7 +373,7 @@ The review shows short masked excerpts of untrusted archive text. Masking can mi
 sensitive details. Keep the excerpts private. The model's answer stays hidden during review.
 
 ```bash
-./tp classify audit 2 --limit 1000 --balanced --version 7 --review 50
+./tp classify audit 2 --limit 1000 --balanced --version 8 --review 50
 ./tp classify audit 2 --limit 1000 --balanced
 ```
 
@@ -397,16 +397,18 @@ on your laptop. Use your own SSH destination and add -p PORT if needed.
 python3 scripts/review_sample.py user@server
 ```
 
-It assumes the server checkout is at ~/do/TorParse and the v8 image has been built.
+It assumes the server checkout is at ~/do/TorParse and the v9 image has been built.
 It uses the CPU audit container, verifies both label files against the same full M8
-export, and takes positions 51–100 in the deterministic review order. These groups
-exclude the first 50 used to refine the prompt. Sites and templates can still repeat.
-The original review order refers to sample selection, not interactive display order.
+export, and takes positions 101–150 in the deterministic review order. These groups
+exclude the first 100 used to refine the prompt. Sites and templates can still repeat.
+The interactive display order can differ from the selection order.
 
 The local data/analysis/reviews/ directory gets a new private folder per invocation.
-Rate blind.jsonl first and save your ratings before opening predictions.jsonl.
-Pair rows by n within one folder. No URL or site IDs are exported. Keep both files
-private because masking is incomplete. The helper leaves manual ratings unchanged.
+Rate blind.jsonl first and save your ratings before opening predictions.jsonl
+or summary.json. The latter contains both aggregate pilot reports and their comparison.
+Pair rows by n within one folder. No URL or site IDs are exported. Keep these files
+private. Masking covers some bare messenger handles and fingerprints but can miss
+sensitive text. The helper leaves manual ratings unchanged.
 Track AI agreement separately from human review.
 
 ### Input, evidence and output
@@ -417,13 +419,20 @@ country, city and other local markers. Qwen sees numbered fragments from the tit
 the opening and up to three spaced mentions across the body. Overlapping windows
 are merged. The serialized input is capped at 1280 tokens before chat formatting.
 When no markers survive cleaning the title and opening still provide topic context.
-v8 adds country spellings in several scripts, including Armenian, Georgian and
-Arabic. It excludes recognized language selectors, localization package names and
-unrelated Russian adjectives matching the beginning of Уральск. Other cues on the
-same page still count. Groups outside the M8 target selection remain out of scope.
+Version 9 recognizes Gazagystan and Qazaxıstan alongside names in several scripts.
+It excludes recognized language selectors, software translation notes, localization
+packages and unrelated Russian adjectives matching the beginning of Уральск.
+Other cues on the same page still count. Groups outside the M8 target selection
+remain out of scope.
 
-When a fragment contains only recognized country lists or dense cryptocurrency
-keyword runs, its ID can support mention only. Other fragments can still support
+The country_title hint identifies a title fragment that looks like a section
+dedicated to Kazakhstan. A prediction of none, mention or uncertain on such a
+page triggers one full retry. If the conflict persists, the label stays available
+with a title_conflict review flag. The hint never forces a positive label.
+country_title_labels counts final outcomes for pages with the hint.
+
+When a fragment contains only recognized country lists, repeated prices by country,
+city and country pairs in a list, or dense cryptocurrency keyword runs, its ID can support mention only. Other fragments can still support
 primary or related. only_weak_fragments counts pages whose eligible fragments all
 have this restriction. The vocabulary and list heuristics are incomplete. A real
 story with several countries in a row can look like a list. Check both missed
@@ -445,7 +454,7 @@ finance, law, employment, education and transport. The fraud vocabulary distingu
 data_trade from phishing. Model labels describe sampled content and cannot establish
 facts, wrongdoing or recall on pages missed by the original selection.
 
-Version 8 generates a seven-value JSON array. During greedy decoding the
+Version 9 generates a seven-value JSON array. During greedy decoding the
 classifier restricts categories to the configured labels and evidence IDs to the
 eligible choices for each page. With no candidate, only none and uncertain are
 available. Valid IDs alone cannot establish a meaningful connection to Kazakhstan.
@@ -482,9 +491,9 @@ committed batches across restarts, excluding model loads and idle time between r
 Full runs omit both --limit and --balanced and include the
 pilot groups again in a separate directory.
 
-Under DATA_DIR/analysis/classify/2-v8-{100,balanced-1000,full}, state.db holds
+Under DATA_DIR/analysis/classify/2-v9-{100,balanced-1000,full}, state.db holds
 SQLite checkpoints, labels.parquet holds per-group results and report.json holds
-counts, per-site breakdowns and provenance. Existing v4 through v7 directories stay intact.
+counts, per-site breakdowns and provenance. Existing v4 through v8 directories stay intact.
 The report command checks the labels checksum. --sites N prints the largest sites.
 Keep --examples output private. The summary and relevance_reason may contain errors
 or private information despite masking. Share aggregate counts only.

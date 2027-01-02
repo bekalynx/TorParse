@@ -73,8 +73,11 @@ def replay(
     from_v5=False,
     from_v6=False,
     from_v7=False,
+    from_v8=False,
 ):
-    version = next((v for v, flag in [(5, from_v5), (6, from_v6), (7, from_v7)] if flag), c.VERSION)
+    version = next(
+        (v for v, flag in [(5, from_v5), (6, from_v6), (7, from_v7), (8, from_v8)] if flag), c.VERSION
+    )
     dest = c.destination(output, snapshot, limit, balanced, version)
     report = c.read_report(dest)
     folder = c.export.dataset(datasets, snapshot, None)
@@ -126,6 +129,7 @@ if __name__ == "__main__":
     source.add_argument("--from-v5", action="store_true", help="test the current classifier on v5 failures")
     source.add_argument("--from-v6", action="store_true", help="test the current classifier on v6 failures")
     source.add_argument("--from-v7", action="store_true", help="test the current classifier on v7 failures")
+    source.add_argument("--from-v8", action="store_true", help="test the current classifier on v8 failures")
     args = parser.parse_args()
     if min(args.snapshot, args.limit) < 1:
         parser.error("snapshot and limit must be positive")
@@ -138,6 +142,7 @@ if __name__ == "__main__":
                 from_v5=args.from_v5,
                 from_v6=args.from_v6,
                 from_v7=args.from_v7,
+                from_v8=args.from_v8,
             ),
             indent=2,
         )
