@@ -46,9 +46,16 @@ def review_text(doc):
     return "\n[…]\n".join(lines)
 
 
+def review_sample(selected, count, offset=0):
+    """Stable slices independent of predictions and existing human labels."""
+    if count < 1 or offset < 0:
+        raise ValueError("invalid review sample range")
+    ordered = sorted(selected, key=lambda r: hashlib.sha256(f"audit:{r[0]}:{r[1]}".encode()).digest())
+    return ordered[offset : offset + count]
+
+
 def review(db, data, selected, documents, count):
-    # Hash order is identical across versions, independent of the predicted label.
-    sample = sorted(selected, key=lambda r: hashlib.sha256(f"audit:{r[0]}:{r[1]}".encode()).digest())[:count]
+    sample = review_sample(selected, count)
     done = set(db.execute("SELECT gid, uid FROM manual"))
     pending = [r for r in sample if r[:2] not in done]
     print("Оцени связь с Казахстаном по фрагментам. При повторном запуске сохраняется тот же набор.")

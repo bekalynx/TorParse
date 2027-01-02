@@ -44,14 +44,14 @@ def test_target_member_not_canonical(tmp_path, monkeypatch):
     out = tmp_path / "out"
     result = classify.run(folder, info, out, None, 2, lambda: [Fake()], 0)
     assert result["counts"]["relevance"] == {"primary": 1}
-    rows = pq.read_table(out / "1-v7-full/labels.parquet").to_pylist()
+    rows = pq.read_table(out / "1-v8-full/labels.parquet").to_pylist()
     assert len(rows) == 1
     assert rows[0]["duplicate_group"] == 8 and rows[0]["url_id"] == 2
     assert "clean_text" not in rows[0]
-    assert classify.read_report(out / "1-v7-full", 1)["groups"] == 1
-    (out / "1-v7-full/labels.parquet").write_bytes(b"broken")
+    assert classify.read_report(out / "1-v8-full", 1)["groups"] == 1
+    (out / "1-v8-full/labels.parquet").write_bytes(b"broken")
     with pytest.raises(ValueError, match="checksum"):
-        classify.read_report(out / "1-v7-full")
+        classify.read_report(out / "1-v8-full")
     assert classify.run(folder, info, out, None, 2, None) == result
     with pytest.raises(ValueError, match="checkpoint"):
         classify.run(folder, info | {"files": {}}, out, None, 2, None)
@@ -86,7 +86,7 @@ def test_interrupted(tmp_path, monkeypatch):
     monkeypatch.setattr(classify, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     with pytest.raises(RuntimeError, match="interrupted"):
         classify.run(*args, lambda: [InterruptAfterFirst()])
-    assert not (tmp_path / "1-v7-4/report.json").exists()
+    assert not (tmp_path / "1-v8-4/report.json").exists()
     report = classify.run(*args, lambda: [Invalid()])
     assert report["processing_seconds"] == 15 and report["groups_per_minute"] == 16
     assert report["counts"]["status"] == {"ok": 2, "invalid": 2}
@@ -305,6 +305,8 @@ def test_selective_retry(monkeypatch):
         calls.append(prompts)
         if len(calls) == 1:
             return [good, "bad", json.dumps(ANSWER | {"summary": "English only"})]
+        assert candidates[0].prefill == ""
+        assert candidates[1].prefill.endswith(classify.PROSE)
         return [good, "bad"]
 
     monkeypatch.setattr(model, "generate", generate)
@@ -312,6 +314,7 @@ def test_selective_retry(monkeypatch):
     assert [r["retried"] for r in rows] == [False, True, True]
     assert [r["retry_reasons"] for r in rows] == [[], ["invalid"], ["summary_language"]]
     assert [r["retry_improved"] for r in rows] == [False, True, False]
+    assert [r["prose_retried"] for r in rows] == [False, False, True]
     assert rows[1]["evidence_field"] == "title" and not rows[1]["needs_review"]
     assert rows[2]["review_reasons"] == ["summary_language"]
     assert len(calls) == 2 and len(calls[1]) == 2 and all(calls[1])
@@ -320,7 +323,7 @@ def test_selective_retry(monkeypatch):
 def test_balanced_pilot(tmp_path):
     rows = [(1, 1, 1, "ru"), (2, 2, 1, "ru"), (3, 3, 2, "en"), (4, 4, 1, "kk"), (5, 5, 3, "ru")]
     assert [r[0] for r in classify.balanced_sample(rows, 4)] == [1, 3, 5, 4]
-    assert classify.destination(tmp_path, 1, 4, True).name == "1-v7-balanced-4"
+    assert classify.destination(tmp_path, 1, 4, True).name == "1-v8-balanced-4"
     with pytest.raises(ValueError, match="limit"):
         classify.destination(tmp_path, 1, None, True)
 
@@ -345,11 +348,11 @@ def test_replica_does_not_wait_for_slow_sibling():
     assert "6.00 groups/min, ETA 00:10:00" in classify.progress(40, 100, 30, 100)
 
 
-@pytest.mark.parametrize("baseline", [4, 5, 6])
+@pytest.mark.parametrize("baseline", [4, 5, 6, 7])
 def test_compare_requires_same_inputs(tmp_path, baseline):
     old = tmp_path / f"1-v{baseline}-balanced-1"
-    new = tmp_path / "1-v7-balanced-1"
-    current = {"snapshot": 1, "version": 7, "limit": 1, "balanced": True, "files": {}, "groups": 1}
+    new = tmp_path / "1-v8-balanced-1"
+    current = {"snapshot": 1, "version": 8, "limit": 1, "balanced": True, "files": {}, "groups": 1}
     for folder in (old, new):
         folder.mkdir()
 
@@ -359,7 +362,7 @@ def test_compare_requires_same_inputs(tmp_path, baseline):
             row.update(review_reasons=["truncated"], truncated=True, needs_review=True)
         path = folder / "labels.parquet"
         pq.write_table(classify.pa.Table.from_pylist([row], schema=classify.SCHEMA), path)
-        report = dict(current, version=baseline if folder == old else 7, sha256=classify.checksum(path))
+        report = dict(current, version=baseline if folder == old else 8, sha256=classify.checksum(path))
         (folder / "report.json").write_text(json.dumps(report))
 
     save(old, 2)
@@ -420,12 +423,12 @@ def test_no_marker_run_and_report(tmp_path, monkeypatch):
     assert report["no_eligible_fragments"] == report["truncated"] == 1
     assert report["needs_review"] == report["retried"] == report["evidence_verified"] == 0
     assert report["counts"]["secondary_topic"] == {"none": 1}
-    dest = tmp_path / "1-v7-balanced-1"
+    dest = tmp_path / "1-v8-balanced-1"
     assert classify.read_report(dest)["groups"] == 1
     assert "слово111" not in str(pq.read_table(dest / "labels.parquet").to_pylist())
 
 
-@pytest.mark.parametrize("baseline", [5, 6])
+@pytest.mark.parametrize("baseline", [5, 6, 7])
 def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, capsys, baseline):
     from pathlib import Path
     from runpy import run_path
@@ -442,7 +445,7 @@ def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, ca
     monkeypatch.setattr(model, "generate", lambda prompts, diagnostic, candidates: [next(answers)])
     monkeypatch.setattr(classify, "load_models", lambda: [model])
     classify.run(export.dataset(*args[2:]), info, tmp_path, 1, 1, lambda: [model], balanced=True)
-    folder = tmp_path / "1-v7-balanced-1"
+    folder = tmp_path / "1-v8-balanced-1"
 
     def contents():
         return {f.name: f.read_bytes() for f in folder.iterdir()}
@@ -450,8 +453,8 @@ def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, ca
     original = contents()
     stats = replay(1, 1, True, args[2], tmp_path)
     assert stats == {
-        "source_version": 7,
-        "classifier_version": 7,
+        "source_version": 8,
+        "classifier_version": 8,
         "selected": 1,
         "first": {"invalid label for secondary_topic": 1},
         "retry": {"json": 1},
@@ -517,7 +520,7 @@ def test_partial_publish(tmp_path, monkeypatch):
     assert report["counts"]["status"] == {"partial": 1}
     assert report["counts"]["secondary_topic"] == {} and report["counts"]["topic"] == {"economy": 1}
     assert report["review_reasons"] == {"invalid_secondary_topic": 1}
-    assert pq.read_table(tmp_path / "1-v7-1/labels.parquet")["secondary_topic"].null_count == 1
+    assert pq.read_table(tmp_path / "1-v8-1/labels.parquet")["secondary_topic"].null_count == 1
 
 
 def test_compact_answer():
@@ -548,12 +551,13 @@ def test_constrained_batch_with_different_evidence_choices():
             return bytes(tokens).decode()
 
     choices = classify.Choices(Ascii(), classify.LABELS)
-    processor = classify.PrefixFilter(choices, [(1, 3), ()])
-    long = '["related",3,"directory","cryptocurrency","law","payment","technical","'
-    short = '["none",0,"ad","trade","none","job","spam","'
+    processor = classify.PrefixFilter(choices, [classify.Evidence((1, 3)), classify.Evidence(())])
+    long = '["related",3,"directory","cryptocurrency","law","payment","technical"]' + classify.PROSE
+    short = '["none",0,"ad","trade","none","job","spam"]' + classify.PROSE
+    long, short = long.encode(), short.encode()
     ids = torch.zeros(2, 1, dtype=torch.long)
     for i in range(len(long) + 2):
-        scores = torch.arange(128, dtype=torch.float32).repeat(2, 1)
+        scores = torch.arange(256, dtype=torch.float32).repeat(2, 1)
         logits = processor(ids, scores)
         if i == 2:
             assert torch.isfinite(logits[0, ord("r")])
@@ -564,7 +568,7 @@ def test_constrained_batch_with_different_evidence_choices():
             assert torch.isfinite(logits[1]).sum() == 1
         for j, text in enumerate((long, short)):
             if i < len(text):
-                token = ord(text[i])
+                token = text[i]
                 assert logits[j, token] == token
                 ids[j, 0] = token
             else:
@@ -584,7 +588,7 @@ def test_missing_candidates_cannot_be_repaired_by_retry(monkeypatch):
 
     monkeypatch.setattr(model, "generate", generate)
     (row,) = model.classify([{"title": "Gardening", "clean_text": "Spring planting."}])
-    assert calls == [[()]]
+    assert calls == [[classify.Evidence(())]]
     assert row["relevance"] == "uncertain" and not row["retried"]
     assert row["review_reasons"] == ["unverified_evidence"]
 
@@ -625,7 +629,7 @@ def test_blind_review_shared_between_versions(tmp_path, monkeypatch, capsys):
     args = prepare(tmp_path)
     info = export.run(*args)
     report = classify.run(export.dataset(*args[2:]), info, tmp_path, 1, 1, lambda: [Fake()], balanced=True)
-    dest = tmp_path / "1-v7-balanced-1"
+    dest = tmp_path / "1-v8-balanced-1"
     old = tmp_path / "1-v6-balanced-1"
     old.mkdir()
     labels = pq.read_table(dest / "labels.parquet").drop(["retry_improved", "retry_reasons"])
@@ -651,3 +655,176 @@ def test_blind_review_shared_between_versions(tmp_path, monkeypatch, capsys):
     with pytest.raises(ValueError, match="dataset mismatch"):
         classify_audit.audit(dest, report | {"files": {}}, 1, args[2])
     assert classify.read_report(old) == previous
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Ղազախստան",
+        "Cazaquistão",
+        "Қазақстан",
+        "Казахстане",
+        "哈薩克斯坦",
+        "قزاقستان",
+        "Уральске",
+        "Kazachstan",
+    ],
+)
+def test_v8_geography_in_source(name):
+    title = "Обзор " + name
+    doc = {"title": title, "clean_text": ""}
+    source, truncated = classify_context.context(doc, CharTokenizer())
+    assert not truncated and source[0].eligible and not source[0].mention_only
+    row = classify.assess(classify.decode_answer(json.dumps(ANSWER), False), doc, source)
+    assert row["evidence_verified"] and title[row["evidence_start"] : row["evidence_end"]] == title
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Уральские пельмени",
+        "Газета Уральский рабочий",
+        "task-kazakh-kde-desktop",
+        "Қазақ тілі English Français Deutsch",
+        "Langue Français Kazakh English",
+        "Қазақша (KK Kazakh)",
+    ],
+)
+def test_v8_localization_is_not_geography(text):
+    assert not classify_context.positions(text)
+    assert not classify_context.fragment("title", text, 0, len(text)).eligible
+    # An unrelated language selector cannot suppress a local story.
+    mixed = text + " В Алматы открылась выставка."
+    assert classify_context.positions(mixed) == [mixed.index("Алматы")]
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        "Россия, Украина и Казахстан",
+        "Kazakhstan, Uzbekistan, Kyrgyzstan",
+        "Эстония Қазақстан Қырғызстан Өзбекстан",
+        "bitcoin ethereum " * 6 + "Казахстан",
+    ],
+)
+def test_v8_weak_evidence_only_supports_mention(listing):
+    doc = {"title": listing, "clean_text": "В Алматы открылась выставка."}
+    source, _ = classify_context.context(doc, CharTokenizer())
+    plan = classify.generation_plan(source, None)
+    assert plan.eligible == (1, 2) and plan.mention_only == (1,)
+    assert json.loads(classify_context.serialize(source))["mention_only"] == [1]
+    for label, number, verified in [("primary", 1, False), ("mention", 1, True), ("related", 2, True)]:
+        response = classify.decode_answer(
+            json.dumps(ANSWER | {"relevance": label, "evidence_id": number}), False
+        )
+        row = classify.assess(response, doc, source)
+        assert row["evidence_verified"] is verified
+        if not verified:
+            assert row["relevance"] == "uncertain"
+
+
+def test_v8_substantive_cue_after_lists():
+    text = "Россия, Украина и Казахстан подписали соглашение."
+    assert not classify_context.fragment("clean_text", text, 0, len(text)).mention_only
+    lists = ("Тарифы: Казахстан, Россия, Украина. " + "пробел " * 90) * 6
+    news = "Саммит в Алматы."
+    text = lists + news + lists
+    fragments, _ = classify_context.context({"title": "", "clean_text": text}, CharTokenizer())
+    assert any("Алматы" in f.text and not f.mention_only for f in fragments)
+
+
+def test_v8_constrained_options_and_prose_retry():
+    class Bytes:
+        def encode(self, text, **_):
+            return list(text.encode())
+
+        def decode(self, tokens, **_):
+            return bytes(tokens).decode()
+
+    choices = classify.Choices(Bytes(), classify.LABELS)
+
+    def allowed(root, prefix):
+        for token in prefix.encode():
+            if token not in root:
+                return False
+            root = root[token]
+        return True
+
+    root = choices.start((1, 2), (1,))
+    assert not allowed(root, '["primary",1,') and not allowed(root, '["related",1,')
+    assert allowed(root, '["primary",2,') and allowed(root, '["mention",1,')
+    weak = choices.start((1,), (1,))
+    assert not allowed(weak, '["primary"')
+    assert allowed(weak, '["none",0,') and allowed(weak, '["uncertain",0,')
+    previous = assessed(summary="English only")
+    source, _ = classify_context.context({"title": "Алматы", "clean_text": ""}, CharTokenizer())
+    plan = classify.generation_plan(source, previous)
+    assert plan.prefill.endswith(classify.PROSE)
+    assert classify.PrefixFilter(choices, [plan]).nodes == [{}]
+    parsed = classify.parse_answer(
+        plan.prefill + 'Статья "Обзор" о Казахстане.\nСвязь: Главная тема — экономика Казахстана.'
+    )
+    assert all(parsed[k] == ANSWER[k] for k in classify.ORDER[:-2])
+    for suffix in ["", "Обзор.", "Обзор.\nСвязь:", "Итог\nСвязь: нет\nлишнее", "Итог\nСвязь: нет\nСвязь: да"]:
+        assert classify.decode_answer(plan.prefill + suffix, False)["status"] == "invalid"
+
+
+def test_v8_holdout_does_not_overlap():
+    selected = [(n, n + 9) for n in range(1000)]
+    original = classify_audit.review_sample(selected, 50)
+    holdout = classify_audit.review_sample(selected[::-1], 50, 50)
+    assert len(holdout) == 50 and not set(holdout).intersection(original)
+    assert original + holdout == classify_audit.review_sample(selected, 100)
+    with pytest.raises(ValueError):
+        classify_audit.review_sample(selected, 50, -1)
+
+
+def test_private_holdout(tmp_path, monkeypatch):
+    from pathlib import Path
+    from runpy import run_path
+
+    sample = run_path(str(Path(__file__).parents[1] / "scripts/review_sample.py"))["sample"]
+    monkeypatch.setattr(clean, "language", lambda text: "ru")
+    args = prepare(tmp_path)
+    info = export.run(*args)
+    report = classify.run(export.dataset(*args[2:]), info, tmp_path, 1, 1, lambda: [Fake()], balanced=True)
+    dest = tmp_path / "1-v8-balanced-1"
+    old = tmp_path / "1-v7-balanced-1"
+    old.mkdir()
+    (old / "labels.parquet").write_bytes((dest / "labels.parquet").read_bytes())
+    (old / "report.json").write_text(json.dumps(report | {"version": 7}))
+    result = sample(args[2], tmp_path, 1, 1, 0, 1)
+    assert set(result["blind"][0]) == {"n", "text"}
+    assert result["predictions"] == [{"n": 1, "v7": "primary", "v8": "primary"}]
+    assert not list(tmp_path.glob("review-*.sqlite3"))
+    with pytest.raises(ValueError, match="incomplete"):
+        sample(args[2], tmp_path, 1, 1, 1, 1)
+    (old / "labels.parquet").write_bytes(b"bad")
+    with pytest.raises(ValueError, match="checksum"):
+        sample(args[2], tmp_path, 1, 1, 0, 1)
+
+
+def test_v8_prose_retry_publication(tmp_path, monkeypatch):
+    monkeypatch.setattr(clean, "language", lambda text: "ru")
+    args = prepare(tmp_path)
+    info = export.run(*args)
+    model = object.__new__(classify.Classifier)
+    model.tok = CharTokenizer()
+    monkeypatch.setattr(model, "prompt", lambda source, feedback: "")
+    calls = []
+
+    def generate(prompts, diagnostic, candidates):
+        calls.append(candidates[0])
+        if len(calls) == 1:
+            return [json.dumps(ANSWER | {"summary": "English only", "relevance": "none", "evidence_id": 0})]
+        return [calls[-1].prefill + 'Обзор "новых" технологий.\nСвязь: Страна не упоминается.']
+
+    monkeypatch.setattr(model, "generate", generate)
+    report = classify.run(export.dataset(*args[2:]), info, tmp_path, 1, 1, lambda: [model])
+    assert report["retried"] == report["retry_improved"] == report["prose_retried"] == 1
+    assert report["only_weak_fragments"] == 0
+    assert report["counts"]["relevance"] == {"none": 1}
+    assert report["counts"]["status"] == {"ok": 1}
+    row = pq.read_table(tmp_path / "1-v8-1/labels.parquet").to_pylist()[0]
+    assert row["prose_retried"] and row["evidence_id"] == 0
+    assert row["summary"] == 'Обзор "новых" технологий.'

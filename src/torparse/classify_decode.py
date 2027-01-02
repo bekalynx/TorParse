@@ -1,6 +1,7 @@
-"""Restrict the categorical prefix of a compact JSON array during greedy Qwen generation."""
+"""Constrain the seven JSON fields before the Russian text lines."""
 
 from functools import lru_cache
+from typing import NamedTuple
 
 ORDER = (
     "relevance",
@@ -15,6 +16,15 @@ ORDER = (
 )
 
 
+PROSE = "\nКратко: "
+
+
+class Evidence(NamedTuple):
+    eligible: tuple[int, ...]
+    mention_only: tuple[int, ...] = ()
+    prefill: str = ""
+
+
 class Choices:
     """A trie per field. All complete choices share the next field's trie."""
 
@@ -23,9 +33,9 @@ class Choices:
         self.labels = labels
         self.tail = {}
         for field in reversed(ORDER[2:-2]):
-            self.tail = self.branch([value + '","' for value in labels[field]], self.tail)
-        # Bounded by the possible subsets of the five presented fragments.
-        self.start = lru_cache(maxsize=32)(self._start)
+            ending = '"]' + PROSE if field == "quality" else '","'
+            self.tail = self.branch([value + ending for value in labels[field]], self.tail)
+        self.start = lru_cache(maxsize=256)(self._start)
 
     def branch(self, options, following):
         root = {}
@@ -43,11 +53,16 @@ class Choices:
             node[tokens[-1]] = following
         return root
 
-    def _start(self, eligible):
+    def _start(self, eligible, mention_only=()):
+        def allowed(label):
+            if label in ("none", "uncertain"):
+                return (0,)
+            if label == "mention":
+                return eligible
+            return tuple(n for n in eligible if n not in mention_only)
+
         options = [
-            f'["{label}",{number},"'
-            for label in self.labels["relevance"]
-            for number in ((0,) if label in ("none", "uncertain") else eligible)
+            f'["{label}",{number},"' for label in self.labels["relevance"] for number in allowed(label)
         ]
         return self.branch(options, self.tail)
 
@@ -56,7 +71,8 @@ class PrefixFilter:
     """Per-generation state, one path per batch item. No masking in the two prose fields."""
 
     def __init__(self, choices, candidates):
-        self.nodes = [choices.start(tuple(ids)) for ids in candidates]
+        # A prose-only retry already has a validated header.
+        self.nodes = [{} if c.prefill else choices.start(c.eligible, c.mention_only) for c in candidates]
         self.started = False
         self.finished = False
 

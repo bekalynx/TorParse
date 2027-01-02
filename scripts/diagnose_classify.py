@@ -72,8 +72,9 @@ def replay(
     *,
     from_v5=False,
     from_v6=False,
+    from_v7=False,
 ):
-    version = 5 if from_v5 else 6 if from_v6 else c.VERSION
+    version = next((v for v, flag in [(5, from_v5), (6, from_v6), (7, from_v7)] if flag), c.VERSION)
     dest = c.destination(output, snapshot, limit, balanced, version)
     report = c.read_report(dest)
     folder = c.export.dataset(datasets, snapshot, None)
@@ -124,12 +125,20 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--from-v5", action="store_true", help="test the current classifier on v5 failures")
     source.add_argument("--from-v6", action="store_true", help="test the current classifier on v6 failures")
+    source.add_argument("--from-v7", action="store_true", help="test the current classifier on v7 failures")
     args = parser.parse_args()
     if min(args.snapshot, args.limit) < 1:
         parser.error("snapshot and limit must be positive")
     print(
         json.dumps(
-            replay(args.snapshot, args.limit, args.balanced, from_v5=args.from_v5, from_v6=args.from_v6),
+            replay(
+                args.snapshot,
+                args.limit,
+                args.balanced,
+                from_v5=args.from_v5,
+                from_v6=args.from_v6,
+                from_v7=args.from_v7,
+            ),
             indent=2,
         )
     )
