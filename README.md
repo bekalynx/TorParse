@@ -312,70 +312,92 @@ Hybrid search also skips previews containing three or more technical markers
 This heuristic can hide useful previews and return fewer than top results. Omit
 --hybrid to inspect unfiltered semantic results. The index stays unchanged.
 
-## M10.1 · Kazakhstan classification
+## M10.2 · Kazakhstan classification
 
-The optional offline classifier reads the full M8.5 export directly. No embedding
-index, database, network or crawler restart is required at runtime. Setup downloads
-the pinned Qwen/Qwen2.5-7B-Instruct weights (~15.2 GB plus Docker build overhead).
-Reserve space on Docker's disk as well as DATA_DIR. Use an idle GPU server.
+The optional offline classifier reads the full M8.5 Parquet export. The crawler,
+database and M9 index can stay offline. Setup downloads pinned Qwen/Qwen2.5-7B-Instruct
+weights (~15.2 GB plus build overhead) on a fresh build. Use an idle GPU server.
+The M10.2 code is copied after the large weights layer.
+
+### Pilot and comparison
+
+Run a balanced pilot on the same snapshot and limit used for M10.1. To compare
+with an existing v4 balanced pilot on snapshot 1, run these commands.
 
 ```bash
 ./tp classify setup
 ./tp classify check
-time ./tp classify run 1 --limit 100
-./tp classify report 1 --limit 100 --sites 10 --examples 5
 time ./tp classify run 1 --limit 100 --balanced
-./tp classify report 1 --limit 100 --balanced --sites 10
+./tp classify report 1 --limit 100 --balanced --compare-v4 --sites 10
 ```
 
-Check requires primary and none respectively on two synthetic examples on each
-FP32 replica, with no review flags. The default pilot preserves the M10 hash order.
-The optional --balanced pilot requires --limit. It rotates through sites and through
+The check requires primary and none respectively on two synthetic examples on
+each FP32 replica, with no review flags. The default pilot preserves the M10 hash
+order. With --balanced and --limit, selection rotates across sites and across
 languages within each site in deterministic hash order. Use it to inspect diversity.
-Its proportions do not estimate archive prevalence. Inspect a sample privately before scaling up.
-The full run uses a separate directory and includes the pilot groups again.
+Its proportions do not estimate archive prevalence.
+
+--compare-v4 checks the Parquet digests and requires the same input files, sampling
+settings and (duplicate_group, url_id) pairs. It reports label transitions, retries,
+invalid answers, unsupported evidence and review counts excluding truncation alone
+for both versions. The evidence rules changed. Fewer flags do not establish better
+accuracy. Inspect changed labels against the source locally before scaling up.
+
+On a new snapshot without a v4 baseline, omit --compare-v4.
 
 ```bash
-time ./tp classify run 1
-./tp classify report 1
+time ./tp classify run 2 --limit 100 --balanced
+./tp classify report 2 --limit 100 --balanced --sites 10 --examples 5
 ```
 
-The input is one page per nonempty group with a relevance=2 member. Prefer that
-member even if another page is canonical. The classifier sees a title and a bounded
-excerpt, up to 2048 text tokens sampled from the opening and a region near a
-Kazakhstan keyword when possible. The truncated field marks sampled bodies.
-These labels describe sampled content and do not establish facts or wrongdoing.
-Results do not measure recall among pages missed by the original keyword rule.
+### Input, evidence and output
+
+Selection takes one relevance=2 member of each nonempty target group, preferring
+the canonical member when eligible. M10.2 scans the title and cleaned text for
+country, city and other local markers. Qwen sees numbered fragments from the title,
+the opening and up to three spaced mentions across the body. Overlapping windows
+are merged. The serialized input is capped at 1280 tokens before chat formatting.
+When no markers survive cleaning the title and opening still provide topic context.
+The marker vocabulary is incomplete and some markers are ambiguous.
+
+For primary (main subject), related (concrete tie) or mention (incidental), the model
+selects a one-based evidence_id from the eligible fragments. Only a selected fragment
+with a marker and matching original text can pass. evidence_field and the zero-based
+character range [evidence_start, evidence_end) point into title or clean_text.
+For clean_text, follow the URL row's exact_url_id into texts.parquet. The range covers
+a whole context window. Verification establishes text presence only. No raw fragment
+is saved as evidence. For none and uncertain the ID must be 0. An unsupported positive
+or conflicting ID becomes uncertain, with model_relevance retaining the prediction.
+no_eligible_fragments counts pages with no selectable fragment.
+
+topic and secondary_topic distinguish the main subject and one optional additional
+subject. Repeated or omitted secondary labels become none. Topics include telecom,
+finance, law, employment, education and transport. The fraud vocabulary distinguishes
+data_trade from phishing. Model labels describe sampled content and cannot establish
+facts, wrongdoing or recall on pages missed by the original selection.
+
+The decoder accepts JSON fences, a single trailing object comma and decimal string
+IDs. Duplicate keys, multiple objects and unknown labels are rejected. Format errors,
+evidence issues and suspect Russian output get one corrective retry. The response
+with fewer review flags wins among valid responses, with ties going to the retry.
+The language checks are heuristic. needs_review counts remaining issues and uncertain
+relevance. truncated is independent, recording any omitted title or body content.
+Review reasons overlap. Invalid answers have null labels and an aggregate error class
+(json or schema). A parsed response can still be incorrect.
+
+### Execution and files
 
 Each GPU with at least 30.5 GiB free gets a complete independent FP32 replica.
-The multi-device layer split is reserved for diagnostics. Use batch size one (default)
-on 32 GiB V100s. Long prompts use 256-token prefill chunks to reduce peak memory.
-Non-finite or constant scores stop the run before committing the affected batch.
-Repeat the same command to resume. SQLite commits completed batches.
-Under DATA_DIR/analysis/classify/1-v4-{100,balanced-100,full}, state.db holds checkpoints,
-labels.parquet holds per-group results and report.json holds counts and provenance.
-Invalid model answers get status invalid and null labels, and are counted separately.
-The report command checks the Parquet checksum. Join on duplicate_group and url_id
-in the same snapshot. Summaries are model-generated and may contain errors or
-private information despite masking. Share aggregate counts only.
+Replicas take the next batch as they finish. Use batch size one (default) on
+32 GiB V100s. Long prompts use 256-token prefill chunks. Non-finite or constant
+scores stop the run before committing the affected batch. Repeat the same command
+to resume. Throughput and ETA use groups processed since the current run started
+after model loading. Full runs omit both --limit and --balanced and include the
+pilot groups again in a separate directory.
 
-
-Version 4 leaves v3 results intact. Reports show source language counts and
---sites N prints the N largest sites by selected group count. Full per-site counts
-are in report.json. The topic vocabulary now separates cryptocurrency from technology.
-
-For primary (main subject), related (concrete local tie) and mention (incidental),
-the model must quote up to 160 characters containing a recognized geographic marker.
-The quote must occur literally in both the presented field and its original value.
-Only the field and zero-based character range [start, end) are stored for the quote.
-A verified match establishes text presence only. The marker list is incomplete.
-Unsupported positives become uncertain with the original prediction in model_relevance.
-
-Invalid answers, unsupported positives and suspected non-Russian summaries or
-relevance reasons get one corrective retry. The best valid response by review flag
-count wins, with ties going to the retry. A numerical failure still stops the batch.
-Language checks use Russian letter share, script hints and M8 language detection
-for longer sentences. Short or mixed-language text can fool these checks.
-needs_review includes remaining issues, uncertain relevance and truncated inputs.
-Review reasons overlap. Status ok means the response parsed successfully.
-Treat relevance_reason with the same care as summary.
+Under DATA_DIR/analysis/classify/1-v5-{100,balanced-100,full}, state.db holds
+SQLite checkpoints, labels.parquet holds per-group results and report.json holds
+counts, per-site breakdowns and provenance. Existing v4 directories stay intact.
+The report command checks the labels checksum. --sites N prints the largest sites.
+Keep --examples output private. The summary and relevance_reason may contain errors
+or private information despite masking. Share aggregate counts only.
