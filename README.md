@@ -343,6 +343,13 @@ invalid answers, unsupported evidence and review counts excluding truncation alo
 for both versions. The evidence rules changed. Fewer flags do not establish better
 accuracy. Inspect changed labels against the source locally before scaling up.
 
+To investigate v5 format failures, run
+`./tp classify diagnose-invalid 1 --limit 100 --balanced` with the existing v5 image.
+This uses GPU inference on just the previously invalid pilot pages after checking
+the dataset, labels and prompt. It prints aggregate first-attempt and retry reasons
+and final parse status. It leaves checkpoints and reports untouched. The original
+answers are never stored, so this is a replay and results may differ.
+
 On a new snapshot without a v4 baseline, omit --compare-v4.
 
 ```bash

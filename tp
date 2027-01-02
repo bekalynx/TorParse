@@ -9,6 +9,10 @@ if [[ ${1:-} == embed || ${1:-} == classify ]]; then
   if [[ $service == classify && ${1:-} == diagnose ]]; then
     exec docker compose run --rm --no-deps -T --entrypoint python classify -u - < scripts/diagnose_qwen.py
   fi
+  if [[ $service == classify && ${1:-} == diagnose-invalid ]]; then
+    shift
+    exec docker compose run --rm --no-deps -T --entrypoint python classify -u - "$@" < scripts/diagnose_classify.py
+  fi
   if [[ ${1:-} == setup ]]; then
     data_dir="$(sed -n 's/^DATA_DIR=//p' .env)" || exit 1
     (umask 077 && mkdir -p "${data_dir:-./data}/analysis/$folder") || exit 1

@@ -411,3 +411,39 @@ def test_no_marker_run_and_report(tmp_path, monkeypatch):
     dest = tmp_path / "1-v5-balanced-1"
     assert classify.read_report(dest)["groups"] == 1
     assert "слово111" not in str(pq.read_table(dest / "labels.parquet").to_pylist())
+
+
+def test_invalid_pilot_replay_is_private_and_read_only(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+    from runpy import run_path
+
+    replay = run_path(str(Path(__file__).parents[1] / "scripts/diagnose_classify.py"))["replay"]
+    monkeypatch.setattr(clean, "language", lambda text: "ru")
+    args = prepare(tmp_path)
+    info = export.run(*args)
+    model = object.__new__(classify.Classifier)
+    model.tok = CharTokenizer()
+    monkeypatch.setattr(model, "prompt", lambda source, feedback: feedback)
+    bad = json.dumps(ANSWER | {"secondary_topic": "other", "summary": "private text"})
+    answers = iter([bad, bad, bad, "malformed private text"])
+    monkeypatch.setattr(model, "generate", lambda prompts, diagnostic: [next(answers)])
+    monkeypatch.setattr(classify, "load_models", lambda: [model])
+    classify.run(export.dataset(*args[2:]), info, tmp_path, 1, 1, lambda: [model], balanced=True)
+    folder = tmp_path / "1-v5-balanced-1"
+
+    def contents():
+        return {f.name: f.read_bytes() for f in folder.iterdir()}
+
+    original = contents()
+    stats = replay(1, 1, True, args[2], tmp_path)
+    assert stats == {
+        "selected": 1,
+        "first": {"secondary_topic_other_or_unknown": 1},
+        "retry": {"json": 1},
+        "final": {"invalid": 1},
+    }
+    assert "private" not in capsys.readouterr().out + json.dumps(stats)
+    assert original == contents()
+    monkeypatch.setattr(classify, "SYSTEM", "different")
+    with pytest.raises(ValueError, match="mismatch"):
+        replay(1, 1, True, args[2], tmp_path)
